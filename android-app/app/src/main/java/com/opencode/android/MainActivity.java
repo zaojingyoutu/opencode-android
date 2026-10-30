@@ -102,6 +102,8 @@ public class MainActivity extends Activity {
     // 深链：来自审批横幅的目录/会话，点开后 WebView 需切到对应项目/会话
     private String pendingDirectory;
     private String pendingSessionId;
+    /** 上次离开 App 时的页面路由 (server 冷启动后回到它, 不再一律回首页) */
+    private static final String KEY_LAST_PAGE_PATH = "last_page_path";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -852,9 +854,29 @@ public class MainActivity extends Activity {
                     cm.setCookie(embedded.serverUrl(), cookie);
                     cm.flush();
                 }
-                webView.loadUrl(embedded.serverUrl() + "/");
+                // 冷启动回到上次离开的那一页 (审批随 server 重启失效, 但人得回到那条会话里接着发);
+                // 审批横幅深链例外: 目标页由 onPageFinished 里的 pendingDeepLinkJs 决定
+                String path = pendingSessionId != null || pendingDirectory != null
+                        ? "" : prefs.getString(KEY_LAST_PAGE_PATH, "");
+                webView.loadUrl(embedded.serverUrl() + path);
             });
         });
+    }
+
+    /** 记下离开时的 SPA 路由 (pushState 后 getUrl 即为当前页), 供 load() 回来时用 */
+    private void rememberLastPage() {
+        if (webView == null) return;
+        String url = webView.getUrl();
+        if (url == null) return;
+        Uri u = Uri.parse(url);
+        if (!isLocalUrl(u)) return;
+        String path = u.getPath() == null ? "" : u.getPath();
+        if (u.getQuery() != null) path += "?" + u.getQuery();
+        if (path.isEmpty() || path.equals("/")) {
+            prefs.edit().remove(KEY_LAST_PAGE_PATH).apply();
+        } else {
+            prefs.edit().putString(KEY_LAST_PAGE_PATH, path).apply();
+        }
     }
 
     /** 点击覆盖层/状态文字重试 */
@@ -1704,6 +1726,7 @@ public class MainActivity extends Activity {
         resyncGen++;
         permReconcileGen++;
         lastPauseWall = System.currentTimeMillis();
+        rememberLastPage();
     }
 
     @Override

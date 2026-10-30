@@ -22,9 +22,10 @@ import android.util.Log;
  * 与 ServerManager 同进程, 不重复启动逻辑; 只负责"保活 + 通知 + 唤醒锁 + 空闲看护"。
  *
  * 空闲看护 (省电核心): 后台守护线程每 60s 采样一次容器 CPU 用量,
- *   - 忙碌/亮屏/近期有客户端活动 → 保持唤醒锁, server 继续跑 (长任务不中断);
+ *   - 忙碌/有未完成消息/待批准 → 保持唤醒锁, server 继续跑 (长任务不中断);
  *   - 连续空闲 RELEASE_MINUTES 分钟 → 释放唤醒锁 (息屏后 CPU 可休眠);
- *   - 连续空闲 120 分钟 (默认, prefs 可调) → 自动停止 server + 前台服务 (彻底省电);
+ *   - 连续空闲 20 分钟 (默认, prefs 可调) → 自动停止 server + 前台服务 (彻底不常驻);
+ *     用户再点开 App 时由 MainActivity.onResume / startServer 重新拉起;
  *   - 屏幕熄灭且无客户端活动时容器仍持续高 CPU 超过 FORCE_STOP_MINUTES →
  *     视为失控进程, 强制停止 (防止后台空转烧电); AI 回复推进期间除外。
  */
@@ -51,15 +52,15 @@ public class ServerService extends Service {
 
     // ---- 空闲看护参数 ----
     private static final long WATCHDOG_PERIOD_MS = 60_000;        // 采样周期
-    private static final long CLIENT_ACTIVE_MS = 10 * 60_000L;    // 客户端活动窗口
+    private static final long CLIENT_ACTIVE_MS = 10 * 60_000L;    // 只用于失控强停判定 (不再挡空闲计数)
     private static final long SELF_HEAL_WINDOW_MS = 30 * 60_000L; // 进程被杀后自愈窗口
     private static final int BUSY_TICKS = 500;   // 60s 内 CPU ≥5s(≈8% 平均) 视为忙碌
     private static final int RELEASE_MINUTES = 3;   // 连续空闲 3 分钟 → 释放唤醒锁
-    private static final int STOP_MINUTES_DEFAULT = 120; // 连续空闲默认 120 分钟 → 自动停止
-    /** 空闲自动停止阈值 (分钟): prefs idle_stop_minutes 可调 (30/120/360),
+    private static final int STOP_MINUTES_DEFAULT = 20; // 连续空闲默认 20 分钟 → 自动停止
+    /** 空闲自动停止阈值 (分钟): prefs idle_stop_minutes 可调 (20/30/120/360),
      *  ≤0 表示从不自动停止 (失控强停与唤醒锁逻辑不受影响, 仍保底)。
-     *  默认从 30 放宽到 120: 唤醒锁 3 分钟即释放,  idle server 几乎零耗电,
-     *  代价只是常驻内存, 换一天内多次打开免冷启动 (proot+opencode 启动数十秒)。 */
+     *  20 分钟: 无回复无 CPU 就没必要占着前台服务与常驻通知, 点开 App 会冷启动
+     *  (proot+opencode 数十秒), 换来的是不用后台常驻。 */
     private int stopMinutes() {
         return prefs().getInt("idle_stop_minutes", STOP_MINUTES_DEFAULT);
     }
@@ -141,6 +142,14 @@ public class ServerService extends Service {
     static int permStateOf(org.json.JSONArray perms) {
         if (perms == null) return PERM_UNKNOWN;
         return perms.length() > 0 ? PERM_NONEMPTY : PERM_EMPTY;
+    }
+
+    /** 亮屏但不在本 App 前台时的空闲计数 (纯函数, 可单元测试):
+     *  任务在跑 / 有未完成消息 / 待批 / 状态未知 → 清零, 否则累计。
+     *  累计到 stopMinutes() 就停前台服务 (不再常驻), 用户点开 App 再冷启动。 */
+    static int idleAfterVisibleTick(boolean busy, boolean pending, boolean pendingApproval,
+                                    boolean statusUnknown, int idleMinutes) {
+        return (busy || pending || pendingApproval || statusUnknown) ? 0 : idleMinutes + 1;
     }
 
     @Override
@@ -670,14 +679,17 @@ public class ServerService extends Service {
         ServerManager.Status st = server.status();
 
         if (interactive) {
-            // 亮屏 (不在本 App 前台): 屏幕本身保证 CPU 活跃, 不需要唤醒锁, 也不累计空闲
-            idleMinutes = 0;
+            // 亮屏 (不在本 App 前台): 屏幕本身保证 CPU 活跃, 不需要唤醒锁。
+            // 空闲仍要累计, 否则"一直亮屏挂着别的 App"会让前台服务永远常驻
             busyMinutes = 0;
             releaseWakeLock();
-        } else if (busy || clientActive) {
-            // 息屏但有任务在跑 / 用户近期在用
+            // status 拉取失败 (sessionUpdated<0, server 忙/挂) 不算空闲, 别把干活的 server 停掉
+            idleMinutes = idleAfterVisibleTick(busy, st.pending, hasPendingApproval,
+                    st.sessionUpdated < 0, idleMinutes);
+        } else if (busy) {
+            // 息屏且有任务在跑 (有无未完成消息由下面 hasPending 分支判, 它同样持锁)
             idleMinutes = 0;
-            busyMinutes = busy ? busyMinutes + 1 : 0;
+            busyMinutes++;
             acquireWakeLock();
         } else {
             // 息屏且 CPU 不忙: 只要还有未完成消息或待批请求就继续保活。
