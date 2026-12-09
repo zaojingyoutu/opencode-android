@@ -297,6 +297,19 @@ public class ServerManagerNotifTest {
                 "{\"id\":\"evt_5\",\"type\":\"form.cancelled\",\"data\":{\"id\":\"frm_1\"}}"));
     }
 
+    @Test
+    public void sseNeedsStatusPoll_executionEvents_true() {
+        // 2.x 没有 session.idle; 一轮开始/结束靠 session.execution.* 驱动完成通知边沿
+        assertTrue(ServerManager.sseNeedsStatusPoll(
+                "{\"id\":\"evt_1\",\"type\":\"session.execution.started\",\"data\":{}}"));
+        assertTrue(ServerManager.sseNeedsStatusPoll(
+                "{\"id\":\"evt_2\",\"type\":\"session.execution.succeeded\",\"data\":{}}"));
+        assertTrue(ServerManager.sseNeedsStatusPoll(
+                "{\"id\":\"evt_3\",\"type\":\"session.execution.failed\",\"data\":{}}"));
+        assertTrue(ServerManager.sseNeedsStatusPoll(
+                "{\"id\":\"evt_4\",\"type\":\"session.execution.interrupted\",\"data\":{}}"));
+    }
+
     // ---- 待批准请求逐条去重 (多会话/多目录并存时, 每个请求都要弹横幅) ----
 
     @Test

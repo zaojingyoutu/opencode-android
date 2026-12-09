@@ -189,6 +189,82 @@ public class ServerManagerStatusTest {
         assertTrue(s.replying);
     }
 
+    // ---- 2.2.2 扁平消息 (无 info/parts 包装) ----
+
+    @Test
+    public void v2Tail_idleLatest_completedWithText() throws Exception {
+        // 实测 desc 尾包: idle → assistant(completed) → user
+        String sessions = "[{\"id\":\"ses_1\",\"title\":\"t\",\"time\":{\"updated\":" + NOW
+                + "},\"location\":{\"directory\":\"/workspace/app\"}}]";
+        String msgs = "["
+                + "{\"id\":\"msg_idle\",\"type\":\"idle\",\"outcome\":\"succeeded\","
+                + "\"time\":{\"created\":" + (NOW - 1000) + "}},"
+                + "{\"id\":\"msg_a\",\"type\":\"assistant\",\"time\":{\"created\":" + (NOW - MIN)
+                + ",\"streamed\":" + (NOW - 3000) + ",\"completed\":" + (NOW - 2000) + "},"
+                + "\"content\":[{\"type\":\"text\",\"text\":\"done.\"}]},"
+                + "{\"id\":\"msg_u\",\"type\":\"user\",\"time\":{\"created\":" + (NOW - 2 * MIN)
+                + "},\"text\":\"hi\"}]";
+        ServerManager.Status s = parse(sessions, msgs);
+        assertFalse(s.pending);
+        assertFalse(s.replying);
+        assertFalse(s.error);
+        assertEquals("done.", s.lastText);
+        assertEquals(NOW - 1000, s.lastCompletedMs);
+    }
+
+    @Test
+    public void v2RunningTool_pendingAndReplying_evenWhenStale() throws Exception {
+        // 权限待批/长命令期间 tool state 是 running, 没有 completed, 也无 state.time
+        String sessions = "[{\"id\":\"ses_1\",\"title\":\"t\",\"time\":{\"updated\":" + NOW + "}}]";
+        String msgs = "[{\"id\":\"msg_a\",\"type\":\"assistant\",\"time\":{\"created\":"
+                + (NOW - 40 * MIN) + ",\"streamed\":" + (NOW - 39 * MIN) + "},"
+                + "\"content\":[{\"type\":\"tool\",\"name\":\"shell\",\"executed\":false,"
+                + "\"state\":{\"status\":\"running\",\"input\":{}},"
+                + "\"time\":{\"created\":" + (NOW - 39 * MIN) + "}}]}]";
+        ServerManager.Status s = parse(sessions, msgs);
+        assertTrue(s.pending);
+        assertTrue(s.replying);
+    }
+
+    @Test
+    public void v2Interrupted_idleNotPendingNoError() throws Exception {
+        String sessions = "[{\"id\":\"ses_1\",\"title\":\"t\",\"time\":{\"updated\":" + NOW + "}}]";
+        String msgs = "[{\"id\":\"msg_idle\",\"type\":\"idle\",\"outcome\":\"interrupted\","
+                + "\"time\":{\"created\":" + NOW + "}}]";
+        ServerManager.Status s = parse(sessions, msgs);
+        assertFalse(s.pending);
+        assertFalse(s.error);
+        assertEquals(NOW, s.lastCompletedMs);
+    }
+
+    @Test
+    public void v2FailedIdle_errorFlag() throws Exception {
+        String sessions = "[{\"id\":\"ses_1\",\"title\":\"t\",\"time\":{\"updated\":" + NOW + "}}]";
+        String msgs = "[{\"id\":\"msg_idle\",\"type\":\"idle\",\"outcome\":\"failed\","
+                + "\"time\":{\"created\":" + NOW + "}}]";
+        assertTrue(parse(sessions, msgs).error);
+    }
+
+    // ---- 会话列表 (2.x 是 {data:[...]}) ----
+
+    @Test
+    public void parseSessionList_v2Envelope_fillsDirectory() throws Exception {
+        org.json.JSONArray arr = ServerManager.parseSessionList(
+                "{\"data\":[{\"id\":\"ses_1\",\"title\":\"t\",\"time\":{\"updated\":1},"
+                        + "\"location\":{\"directory\":\"/workspace/app\"}}]}");
+        assertEquals(1, arr.length());
+        assertEquals("ses_1", arr.getJSONObject(0).optString("id"));
+        assertEquals("/workspace/app", arr.getJSONObject(0).optString("directory"));
+    }
+
+    @Test
+    public void parseSessionList_legacyArray() throws Exception {
+        org.json.JSONArray arr = ServerManager.parseSessionList(
+                "[{\"id\":\"ses_1\",\"title\":\"t\",\"directory\":\"/workspace\"}]");
+        assertEquals(1, arr.length());
+        assertEquals("/workspace", arr.getJSONObject(0).optString("directory"));
+    }
+
     // ---- 待批准工具 (等待用户权限) ----
 
     @Test
@@ -273,15 +349,15 @@ public class ServerManagerStatusTest {
     @Test
     public void messageUrl_takesTailWithLimit() throws Exception {
         String url = ServerManager.messageUrl("http://127.0.0.1:18888", "ses_1", "/workspace");
-        assertTrue(url.contains("/session/ses_1/message"));
-        assertTrue(url.contains("directory="));
+        assertTrue(url.contains("/api/session/ses_1/message"));
         assertTrue(url.contains("limit=" + ServerManager.MESSAGE_TAIL_LIMIT));
+        assertTrue(url.contains("order=desc"));
     }
 
     @Test
     public void messageUrl_noDirectory() throws Exception {
-        assertEquals("http://127.0.0.1:18888/session/ses_1/message?limit="
-                + ServerManager.MESSAGE_TAIL_LIMIT,
+        assertEquals("http://127.0.0.1:18888/api/session/ses_1/message?limit="
+                + ServerManager.MESSAGE_TAIL_LIMIT + "&order=desc",
                 ServerManager.messageUrl("http://127.0.0.1:18888", "ses_1", ""));
     }
 

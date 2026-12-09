@@ -314,63 +314,57 @@ public class ServerManager {
      *  (顺序与全量一致, 已实测), 取 5 条留余量, 体积从几十 MB 降到几百 KB。 */
     static final int MESSAGE_TAIL_LIMIT = 5;
 
-    /** 最新会话尾部消息 URL (纯函数, 可单元测试)。 */
+    /** 最新会话尾部消息 URL (纯函数, 可单元测试)。2.x 路径带 /api; 目录走请求头,
+     *  order=desc 保证拿到的是最新 N 条 (2.x 默认页序不保证)。 */
     static String messageUrl(String base, String sid, String directory)
             throws java.io.UnsupportedEncodingException {
-        String url = base + "/session/" + sid + "/message";
-        String sep = "?";
-        if (directory != null && !directory.isEmpty()) {
-            url += "?directory=" + java.net.URLEncoder.encode(directory, "UTF-8");
-            sep = "&";
-        }
-        return url + sep + "limit=" + MESSAGE_TAIL_LIMIT;
+        return base + "/api/session/" + sid + "/message?limit=" + MESSAGE_TAIL_LIMIT
+                + "&order=desc";
     }
 
-    /** 聚合所有已知工作区目录的会话列表。
-     *  背景: server 的 /session、/permission 等接口是 per-directory
-     *  (InstanceState 按 directory 隔离); 不带 directory 参数时默认
-     *  取 /workspace。这导致子项目 (如 /workspace/opencode-android)
-     *  的会话/权限对轮询不可见 → 审批横幅在子目录不弹。
-     *  这里枚举宿主 projectsDir 下的所有一级/二级子目录，对每个
-     *  directory 逐个请求并按 id 去重合并，保证任何子项目的待批
-     *  请求都能被轮询到。 */
-    private org.json.JSONArray listSessionsAll() {
-        return listSessionsIn(workspaceDirectories());
+    /** 会话列表的条数上限: 只需要"最近在动的那条", 50 条足够, 别拉全库。 */
+    static final int SESSION_LIST_LIMIT = 50;
+
+    /** 所有目录的会话列表 (2.x 的 /api/session 是全局投影, 一次请求就够;
+     *  1.x 的 /session 是按 directory 隔离的 — 那个版本已不再支持)。 */
+    private org.json.JSONArray listSessionsAll() throws Exception {
+        return parseSessionList(httpGet(serverUrl() + "/api/session?order=desc&limit="
+                + SESSION_LIST_LIMIT));
     }
 
-    private org.json.JSONArray listSessionsIn(java.util.List<String> dirs) {
-        java.util.Set<String> seen = new java.util.HashSet<>();
-        org.json.JSONArray merged = new org.json.JSONArray();
-        if (dirs == null) return merged;
-        for (String dir : dirs) {
-            try {
-                String url = serverUrl() + "/session?directory="
-                        + java.net.URLEncoder.encode(dir, "UTF-8");
-                org.json.JSONArray arr = new org.json.JSONArray(httpGet(url));
-                for (int i = 0; i < arr.length(); i++) {
-                    org.json.JSONObject obj = arr.optJSONObject(i);
-                    if (obj == null) continue;
-                    String id = obj.optString("id", "");
-                    if (id.isEmpty() || !seen.add(id)) continue;
-                    merged.put(obj);
-                }
-            } catch (Exception ignored) {}
+    /** 会话列表响应 → 数组 (2.x 是 {location, data:[...]})。
+     *  把 location.directory 复制到 directory, 供按目录过滤和取消息用。 */
+    static org.json.JSONArray parseSessionList(String body) throws org.json.JSONException {
+        String trimmed = body == null ? "" : body.trim();
+        org.json.JSONArray out = new org.json.JSONArray();
+        if (!trimmed.startsWith("{")) {
+            return new org.json.JSONArray(trimmed);
         }
-        // 兜底: 仅当聚合为空时尝试旧接口 (兼容不支持 directory 的旧版 server)，
-        // 避免对新版 server 每轮多发一次重复请求
-        if (merged.length() == 0) {
-            try {
-                org.json.JSONArray arr = new org.json.JSONArray(httpGet(serverUrl() + "/session"));
-                for (int i = 0; i < arr.length(); i++) {
-                    org.json.JSONObject obj = arr.optJSONObject(i);
-                    if (obj == null) continue;
-                    String id = obj.optString("id", "");
-                    if (id.isEmpty() || !seen.add(id)) continue;
-                    merged.put(obj);
-                }
-            } catch (Exception ignored) {}
+        org.json.JSONArray data = new org.json.JSONObject(trimmed).optJSONArray("data");
+        if (data == null) return out;
+        for (int i = 0; i < data.length(); i++) {
+            org.json.JSONObject obj = data.optJSONObject(i);
+            if (obj == null) continue;
+            String dir = locationDirectory(obj.opt("location"));
+            if (!dir.isEmpty() && !obj.has("directory")) obj.put("directory", dir);
+            out.put(obj);
         }
-        return merged;
+        return out;
+    }
+
+    /** 只保留指定目录的会话; 目录信息缺失的旧数据不丢 (无法判断, 宁可包括)。
+     *  全局列表只拉一次, 过滤在内存里做。 */
+    private org.json.JSONArray listSessionsIn(java.util.List<String> dirs) throws Exception {
+        org.json.JSONArray all = listSessionsAll();
+        if (dirs == null || dirs.isEmpty()) return all;
+        org.json.JSONArray out = new org.json.JSONArray();
+        for (int i = 0; i < all.length(); i++) {
+            org.json.JSONObject obj = all.optJSONObject(i);
+            if (obj == null) continue;
+            String dir = obj.optString("directory", "");
+            if (dir.isEmpty() || dirs.contains(dir)) out.put(obj);
+        }
+        return out;
     }
 
     /** 枚举需要轮询的容器内工作区目录。
@@ -433,27 +427,32 @@ public class ServerManager {
         String sid = latest.optString("id", "");
         String title = latest.optString("title", "");
         if (sid.isEmpty()) return new Status(updated, "", title, false, false, false, "", false, "");
-        org.json.JSONObject msg = msgs.length() > 0
-                ? msgs.optJSONObject(msgs.length() - 1) : null;
+        org.json.JSONObject msg = latestMessage(msgs);
         org.json.JSONObject info = msg != null ? msg.optJSONObject("info") : null;
-        if (info == null) return new Status(updated, sid, title, false, false, false, "", false, "");
-        org.json.JSONObject time = info.optJSONObject("time");
+        // 2.x 消息是扁平的 {id, type, time, content}, 没有 info/parts 包装
+        org.json.JSONObject meta = info != null ? info : msg;
+        if (meta == null) return new Status(updated, sid, title, false, false, false, "", false, "");
+        org.json.JSONArray parts = info != null ? msg.optJSONArray("parts") : msg.optJSONArray("content");
+        org.json.JSONObject time = meta.optJSONObject("time");
         long completed = time != null ? time.optLong("completed", 0L) : 0L;
-        org.json.JSONArray parts = msg.optJSONArray("parts");
-        // 已完成的回复也要带出正文和 completed 时刻:
-        // - lastText: 之前这里硬编码空串, 导致「已完成但页面没渲染 → reload」这段
-        //   唯一的正解在 completed 分支永远走不到 (探针拿到空 snippet 直接跳过),
-        //   回前台丢内容是必然而不是偶发。
-        // - lastCompletedMs: session.time.updated 完成时不推进 (实测落后数分钟),
-        //   只有 completed 能可靠回答「离开前台期间有没有新结果」。
+        String lastText = lastTextOf(parts);
+        String type = meta.optString("type", "");
+        // 2.x 一轮结束会追加一条 idle 消息; 非 assistant 的消息不代表正在生成
+        if (info == null && !"assistant".equals(type)) {
+            long done = "idle".equals(type) && time != null ? time.optLong("created", 0L) : 0L;
+            boolean error = "idle".equals(type) && "failed".equals(meta.optString("outcome", ""));
+            String text = "idle".equals(type) ? latestText(msgs) : "";
+            return new Status(updated, sid, title, false, false, error, text, false, "", done);
+        }
         if (time != null && time.has("completed"))
             return new Status(updated, sid, title, false, false, false,
-                    lastTextOf(parts), false, "", completed);
-        if (!info.isNull("error"))
+                    lastText, false, "", completed);
+        if (!meta.isNull("error"))
             return new Status(updated, sid, title, false, false, true,
-                    lastTextOf(parts), false, "", completed);
+                    lastText, false, "", completed);
         long progress = Math.max(time != null ? time.optLong("created", -1) : -1,
-                latestPartTs(parts));
+                time != null ? time.optLong("streamed", -1) : -1);
+        progress = Math.max(progress, latestPartTs(parts));
         // 关键: 长命令 (构建/安装/测试/下载) 执行期间不会产生任何时间戳更新,
         // tool part 的 time.start 只在启动时写一次。只用"20 分钟内有进展"判断,
         // 超过 20 分钟的单条命令会被误判为不在回复 → 看护线程放锁 → 任务冻死
@@ -462,8 +461,51 @@ public class ServerManager {
         boolean fresh = progress > 0 && nowMs - progress < REPLY_FRESH_MS;
         boolean replying = hasRunningTool(parts) || fresh;
         // 待批准工具调用 (status==pending): agent 等用户批准, 需要醒目的息屏/横幅提醒
-        return new Status(updated, sid, title, true, replying, false, lastTextOf(parts),
+        return new Status(updated, sid, title, true, replying, false, lastText,
                 hasPendingTool(parts), pendingToolSummary(parts));
+    }
+
+    /** 尾部消息里时间最新的一条 (1.x 用 info.time.created, 2.x 用顶层 time.created)。
+     *  2.x 的 desc 顺序与 limit 截断都不影响这里。 */
+    private static org.json.JSONObject latestMessage(org.json.JSONArray msgs) {
+        org.json.JSONObject best = null;
+        long bestTs = Long.MIN_VALUE;
+        for (int i = 0; i < msgs.length(); i++) {
+            org.json.JSONObject m = msgs.optJSONObject(i);
+            if (m == null) continue;
+            org.json.JSONObject info = m.optJSONObject("info");
+            org.json.JSONObject t = (info != null ? info : m).optJSONObject("time");
+            long ts = t != null ? t.optLong("created", Long.MIN_VALUE) : Long.MIN_VALUE;
+            if (ts > bestTs) {
+                bestTs = ts;
+                best = m;
+            }
+        }
+        return best;
+    }
+
+    /** 尾部最新一条 assistant 正文。2.x 一轮结束后最后一条是 idle 占位 (无正文),
+     *  必须往前找到本轮 assistant, 否则回前台内容探针拿到空串, 白掉一整页对齐。
+     *  只认 assistant, 不跨回到上一轮的旧正文。 */
+    private static String latestText(org.json.JSONArray msgs) {
+        String text = "";
+        long bestTs = Long.MIN_VALUE;
+        for (int i = 0; i < msgs.length(); i++) {
+            org.json.JSONObject m = msgs.optJSONObject(i);
+            if (m == null) continue;
+            org.json.JSONObject info = m.optJSONObject("info");
+            org.json.JSONObject meta = info != null ? info : m;
+            String role = info != null ? meta.optString("role", "") : meta.optString("type", "");
+            if (!"assistant".equals(role)) continue;
+            org.json.JSONObject t = meta.optJSONObject("time");
+            long ts = t != null ? t.optLong("created", Long.MIN_VALUE) : Long.MIN_VALUE;
+            if (ts >= bestTs) {
+                bestTs = ts;
+                text = lastTextOf(info != null
+                        ? m.optJSONArray("parts") : m.optJSONArray("content"));
+            }
+        }
+        return text;
     }
 
     /** 是否存在待用户批准的工具调用 (state.status == "pending" = 权限未批, 区别于已批准的 running) */
@@ -516,25 +558,30 @@ public class ServerManager {
         return "";
     }
 
-    /** parts 里是否存在未结束的 tool part (state.status 为 running/pending, 或时间窗开了没关) */
+    /** parts 里是否存在未结束的 tool part (state.status 为 running/streaming/pending, 或时间窗开了没关)。
+     *  2.x 的 tool part 没有 state.time, 用 part 自己的 time.created/completed 判定。 */
     private static boolean hasRunningTool(org.json.JSONArray parts) {
         if (parts == null) return false;
         for (int i = 0; i < parts.length(); i++) {
             org.json.JSONObject p = parts.optJSONObject(i);
             if (p == null) continue;
             org.json.JSONObject state = p.optJSONObject("state");
-            if (state == null) continue;
-            String s = state.optString("status", "");
-            if ("running".equals(s) || "pending".equals(s)) return true;
-            org.json.JSONObject t = state.optJSONObject("time");
-            long start = t != null ? t.optLong("start", -1) : -1;
-            long end = t != null && t.has("end") ? t.optLong("end", -1) : -1;
-            if (start > 0 && end <= 0) return true;
+            if (state != null) {
+                String s = state.optString("status", "");
+                if ("running".equals(s) || "streaming".equals(s) || "pending".equals(s)) return true;
+                org.json.JSONObject t = state.optJSONObject("time");
+                long start = t != null ? t.optLong("start", -1) : -1;
+                long end = t != null && t.has("end") ? t.optLong("end", -1) : -1;
+                if (start > 0 && end <= 0) return true;
+            }
+            org.json.JSONObject pt = p.optJSONObject("time");
+            if (pt != null && pt.has("created") && !pt.has("completed")) return true;
         }
         return false;
     }
 
-    /** parts 里最后一次进展时间: text part 取 time.start/end, tool part 取 state.time.start/end */
+    /** parts 里最后一次进展时间: text part 取 time.start/end, tool part 取 state.time.start/end,
+     *  2.x 取 part 自己的 time.created/completed/ran */
     private static long latestPartTs(org.json.JSONArray parts) {
         long max = -1;
         if (parts == null) return max;
@@ -549,50 +596,31 @@ public class ServerManager {
     }
 
     private static long tsOf(org.json.JSONObject time) {
-        return time == null ? -1 : Math.max(time.optLong("start", -1), time.optLong("end", -1));
+        if (time == null) return -1;
+        return Math.max(Math.max(time.optLong("start", -1), time.optLong("end", -1)),
+                Math.max(Math.max(time.optLong("created", -1), time.optLong("completed", -1)),
+                        time.optLong("ran", -1)));
     }
 
     /** 中止会话当前回复 (孤儿消息收尾用), <b>子线程调用</b>; 尽力而为, 失败只记日志 */
     public void abortSession(String sid) {
-        // per-directory 实例: 不带 directory 时仅在 /workspace 实例找，子项目会 404
-        // 依次尝试已知目录直到成功
-        for (String dir : workspaceDirectories()) {
-            try {
-                String url = serverUrl() + "/session/" + sid + "/abort?directory="
-                        + java.net.URLEncoder.encode(dir, "UTF-8");
-                HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-                try {
-                    conn.setRequestMethod("POST");
-                    conn.setConnectTimeout(3000);
-                    conn.setReadTimeout(3000);
-                    conn.setRequestProperty("Authorization", basicAuth());
-                    conn.setRequestProperty("x-opencode-directory", dir);
-                    int code = conn.getResponseCode();
-                    Log.i(TAG, "abort " + sid + " dir=" + dir + ": http " + code);
-                    if (code == 200) return;
-                } finally {
-                    conn.disconnect();
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "abort failed dir=" + dir + ": " + e);
-            }
-        }
-        // 兜底旧路径
         try {
             HttpURLConnection conn = (HttpURLConnection) new URL(
-                    serverUrl() + "/session/" + sid + "/abort").openConnection();
+                    serverUrl() + "/api/session/" + sid + "/interrupt").openConnection();
             try {
                 conn.setRequestMethod("POST");
                 conn.setConnectTimeout(3000);
                 conn.setReadTimeout(3000);
                 conn.setRequestProperty("Authorization", basicAuth());
+                conn.setDoOutput(true);
+                conn.getOutputStream().close();
                 int code = conn.getResponseCode();
-                Log.i(TAG, "abort " + sid + ": http " + code);
+                Log.i(TAG, "interrupt " + sid + ": http " + code);
             } finally {
                 conn.disconnect();
             }
         } catch (Exception e) {
-            Log.w(TAG, "abort failed: " + e);
+            Log.w(TAG, "interrupt failed: " + e);
         }
     }
 
@@ -788,6 +816,12 @@ public class ServerManager {
         if (json == null || json.isEmpty()) return false;
         if (json.contains("message.part.updated")) return false;
         if (json.contains("session.idle")) return true;
+        // 2.x 没有 session.idle: 一轮开始/结束时是 session.execution.*。
+        // started 让看护线程先记下"正在回复"的基线, 完成/失败/中断才能形成边沿
+        if (json.contains("session.execution.started")
+                || json.contains("session.execution.succeeded")
+                || json.contains("session.execution.failed")
+                || json.contains("session.execution.interrupted")) return true;
         // 2.x: 从通知/网页批完或表单答完, 立刻对一次列表, 让横幅和系统通知及时撤掉
         if (json.contains("permission.replied") || json.contains("form.replied")
                 || json.contains("form.cancelled")) return true;
