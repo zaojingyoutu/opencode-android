@@ -384,6 +384,9 @@ public class ServerService extends Service {
                     continue;
                 }
                 Log.i(TAG, "sse subscribed (" + url + ")");
+                // 断线期间漏掉的 permission.asked 不会重放: 连上先全量对一次,
+                // 否则要等 6 轮心跳 (息屏约 6 分钟) 才轮询到已在待批的请求
+                requestForcedNotify();
                 java.io.BufferedReader reader = new java.io.BufferedReader(
                         new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"));
                 String line;
@@ -433,15 +436,18 @@ public class ServerService extends Service {
             String eventDirectory = null;
             try {
                 org.json.JSONObject wrapper = new org.json.JSONObject(json);
-                if (wrapper.has("payload")) {
-                    org.json.JSONObject payload = wrapper.optJSONObject("payload");
-                    if (payload != null) {
-                        eventDirectory = wrapper.optString("directory", null);
-                        if (eventDirectory != null && !eventDirectory.isEmpty()) {
-                            try { payload.put("__directory", eventDirectory); } catch (Exception ignored) {}
-                        }
-                        effectiveJson = payload.toString();
+                org.json.JSONObject payload = wrapper.optJSONObject("payload");
+                if (payload != null) {
+                    eventDirectory = wrapper.optString("directory", null);
+                    if (eventDirectory != null && !eventDirectory.isEmpty()) {
+                        try { payload.put("__directory", eventDirectory); } catch (Exception ignored) {}
                     }
+                    effectiveJson = payload.toString();
+                } else {
+                    // 2.x 事件是 {type, location:{directory}, data:{...}}; 目录在 location 里,
+                    // data 由 ssePermissionPayload 解开 (不能在这里换掉 json, kind 还靠 type)
+                    org.json.JSONObject loc = wrapper.optJSONObject("location");
+                    if (loc != null) eventDirectory = loc.optString("directory", null);
                 }
             } catch (Exception ignore) {}
 
@@ -563,11 +569,11 @@ public class ServerService extends Service {
                     permissionNotifiedKey += req.optString("id", "") + ",";
                     notifyPermissionFromEvent(req);
                 }
-            } else if (perms != null
-                    && (quests == null || quests.length() == 0)) {
+            } else if (perms != null) {
                 // perms==[] 即 server 亲口确认无待批, 直接撤横幅, 不再被 status() 成败卡住
                 // (之前要求 sessionUpdated>0, status 拉取失败时横幅永久残留);
-                // perms==null 才是拉取失败 (server 忙/挂), 不能撤 — 否则通知会闪一下就被清掉
+                // perms==null 才是拉取失败 (server 忙/挂), 不能撤 — 否则通知会闪一下就被清掉。
+                // 也不能因为还有提问就跳过: 审批已批完时旧的审批横幅必须撤。
                 clearPermissionReminder();
             }
             if (quests != null) {

@@ -260,6 +260,43 @@ public class ServerManagerNotifTest {
         assertEquals("r3", p.optString("id"));
     }
 
+    @Test
+    public void ssePermissionPayload_v2Envelope_unwrapsData() throws Exception {
+        // 2.2.2 实际事件: 外层 id 是 evt_ 事件记录, 请求在 data 里
+        String v2 = "{\"id\":\"evt_251089ccb002ez3IPO7cMWnHAb\",\"type\":\"permission.asked\","
+                + "\"location\":{\"directory\":\"/workspace/app\"},"
+                + "\"data\":{\"id\":\"per_251089ccb001e7LUPcMNxHRPLd\",\"sessionID\":\"ses_1\","
+                + "\"action\":\"shell\",\"resources\":[\"echo hello\"],\"save\":[\"echo *\"]}}";
+        JSONObject p = ServerManager.ssePermissionPayload(v2);
+        assertEquals("per_251089ccb001e7LUPcMNxHRPLd", p.optString("id"));
+        assertEquals("ses_1", p.optString("sessionID"));
+        assertEquals("shell", p.optString("permission"));
+        assertEquals("echo hello", p.optJSONArray("patterns").getString(0));
+        assertTrue(ServerManager.actionablePermission(p));
+    }
+
+    @Test
+    public void sseQuestionPayload_v2Envelope_unwrapsForm() throws Exception {
+        // 2.2.2 form.created: data.form 才是提问对象, 外层 evt id 不能拿去发通知
+        String v2 = "{\"id\":\"evt_2\",\"type\":\"form.created\","
+                + "\"data\":{\"form\":{\"id\":\"frm_1\",\"sessionID\":\"ses_2\","
+                + "\"title\":\"选一个方案\",\"fields\":[{\"key\":\"a\",\"type\":\"string\"}]}}}";
+        JSONObject q = ServerManager.sseQuestionPayload(v2);
+        assertEquals("frm_1", q.optString("id"));
+        assertEquals("ses_2", q.optString("sessionID"));
+        assertEquals("AI 提问: 选一个方案", ServerManager.questionNotice(q, "会话").text);
+    }
+
+    @Test
+    public void sseNeedsStatusPoll_repliedEvents_true() {
+        assertTrue(ServerManager.sseNeedsStatusPoll(
+                "{\"id\":\"evt_3\",\"type\":\"permission.replied\",\"data\":{\"requestID\":\"per_1\"}}"));
+        assertTrue(ServerManager.sseNeedsStatusPoll(
+                "{\"id\":\"evt_4\",\"type\":\"form.replied\",\"data\":{\"id\":\"frm_1\"}}"));
+        assertTrue(ServerManager.sseNeedsStatusPoll(
+                "{\"id\":\"evt_5\",\"type\":\"form.cancelled\",\"data\":{\"id\":\"frm_1\"}}"));
+    }
+
     // ---- 待批准请求逐条去重 (多会话/多目录并存时, 每个请求都要弹横幅) ----
 
     @Test

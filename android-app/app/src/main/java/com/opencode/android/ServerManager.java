@@ -788,6 +788,9 @@ public class ServerManager {
         if (json == null || json.isEmpty()) return false;
         if (json.contains("message.part.updated")) return false;
         if (json.contains("session.idle")) return true;
+        // 2.x: 从通知/网页批完或表单答完, 立刻对一次列表, 让横幅和系统通知及时撤掉
+        if (json.contains("permission.replied") || json.contains("form.replied")
+                || json.contains("form.cancelled")) return true;
         if (json.contains("\"type\":\"idle\"") || json.contains("\"type\": \"idle\"")) return true;
         if (!json.contains("message.updated")) return false;
         int from = 0;
@@ -811,11 +814,20 @@ public class ServerManager {
         return false;
     }
 
-    /** SSE permission 事件 → 带 id 的请求对象 (properties 扁平结构容错); 无 id 返回 null */
+    /** SSE permission 事件 → 带 id 的请求对象; 无 id 返回 null。
+     *  1.x: 请求在 properties 里; 2.x: 整个事件是 {id:evt_*, type, location, data},
+     *  请求在 data 里 (form.created 再包一层 form)。外层 id 是事件总线记录, 不能当请求 id。 */
     public static org.json.JSONObject ssePermissionPayload(String json)
             throws org.json.JSONException {
         org.json.JSONObject req = new org.json.JSONObject(json);
         org.json.JSONObject p = req.optJSONObject("properties");
+        if (p == null) {
+            org.json.JSONObject data = req.optJSONObject("data");
+            if (data != null) {
+                org.json.JSONObject form = data.optJSONObject("form");
+                p = form != null ? form : data;
+            }
+        }
         if (p != null) normalizePermissionRequest(p);
         if (p == null || p.optString("id", "").isEmpty()) {
             p = req;
@@ -838,11 +850,12 @@ public class ServerManager {
         return ssePermissionPayload(json);
     }
 
-    /** 待回答问题 → 通知文案; 取首个问题的 header/question, 选项数附注 */
+    /** 待回答问题 → 通知文案; 2.x 取 form.title, 1.x 取首个问题的 header/question */
     public static PermissionNotice questionNotice(org.json.JSONObject req, String sessionTitle) {
         if (req == null) return new PermissionNotice("", "OpenCode", "AI 请你做个选择");
         String reqId = req.optString("id", "");
         String title = (sessionTitle == null || sessionTitle.isEmpty()) ? "OpenCode" : sessionTitle;
+        String formTitle = req.optString("title", "");
         String header = "";
         String question = "";
         int optCount = 0;
@@ -859,7 +872,8 @@ public class ServerManager {
                 }
             }
         } catch (Exception ignored) {}
-        String detail = !header.isEmpty() ? header : question;
+        String detail = !formTitle.isEmpty() ? formTitle
+                : (!header.isEmpty() ? header : question);
         if (detail.length() > 60) detail = detail.substring(0, 60) + "…";
         String text = detail.isEmpty() ? "AI 请你做个选择"
                 : "AI 提问: " + detail + (optCount > 0 ? " (" + optCount + "选)" : "");

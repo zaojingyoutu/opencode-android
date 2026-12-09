@@ -154,19 +154,16 @@ public class MainActivity extends Activity {
 
     private String pendingDeepLinkJs() {
         if (pendingDirectory == null && pendingSessionId == null) return "null";
-        String dir = pendingDirectory != null ? pendingDirectory.replace("'", "\\'") : "";
         String sess = pendingSessionId != null ? pendingSessionId.replace("'", "\\'") : "";
-        // 深链: 新版 Web UI 用 path 路由 (/server/<b64>/session/<id>), 无 hash。
-        // 用 legacy 格式 /<urlsafe-b64-dir>/session/<id> 跳转 (opencode 仍兼容,
-        // sessionHref/legacySessionHref 并存; b64 规则见 core/util/encode.base64Encode)。
-        // 无会话只有目录时不动当前页 (避免正常启动被误跳空白), 目录靠请求头透传。
+        // 深链: 2.x 路由是 /server/<urlsafe-b64(serverUrl)>/session/<id>。
+        // serverKey 就是连接 URL, 页面自身就是从它加载的, 所以直接取 location.origin,
+        // 不必在 Java 侧再拼端口。无会话只有目录时不动当前页 (目录靠请求头透传)。
         return "(function(){try{"
-                + "var d='" + dir + "';var s='" + sess + "';"
+                + "var s='" + sess + "';"
                 + "if(!s)return false;"
-                + "if(!d)return false;"
-                + "var b=btoa(unescape(encodeURIComponent(d)))"
+                + "var b=btoa(location.origin)"
                 + ".replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=/g,'');"
-                + "var target='/'+b+'/session/'+encodeURIComponent(s);"
+                + "var target='/server/'+b+'/session/'+encodeURIComponent(s);"
                 + "if(location.pathname!==target){location.href=target;return true;}"
                 + "return false;"
                 + "}catch(e){return false}})()";
