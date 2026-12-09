@@ -66,6 +66,8 @@ public class ServerService extends Service {
     }
     private static final int FORCE_STOP_MINUTES = 90; // 息屏无客户端仍持续高 CPU → 强制停止
     private static final int ORPHAN_ABORT_MINUTES = 15; // 持续无进展无 CPU → 判定孤儿并 abort 收尾
+    /** 会话事件活跃期: 收到 message/session/permission 等事件后 3 分钟内视为"有任务在跑" */
+    private static final long ACTIVITY_HOLD_MS = 3 * 60_000L;
 
     private PowerManager.WakeLock wakeLock;
     private PowerManager pm;
@@ -84,6 +86,10 @@ public class ServerService extends Service {
     private int busyMinutes = 0;
     /** 连续"有未完成消息但无进展无 CPU"的分钟数, 用于识别并收尾断流孤儿 */
     private int stalledMinutes = 0;
+    /** 最近一次会话相关 SSE 事件时刻 (elapsedRealtime)。2.x 的 status 接口格式变了,
+     *  看门狗不能只靠 st.pending 判活: 否则息屏 3 分钟就误判空闲放锁, 容器被 Doze 冻住,
+     *  模型流停摆 → 表现为"进后台就不执行"。 */
+    private volatile long lastActivityMs = 0;
 
     // ---- 通知快看护 ----
     /** 通知快看护周期: 60s 空闲看护采样太粗, 快回复 (几秒~1 分钟) 会在两次采样之间完成,
@@ -430,6 +436,7 @@ public class ServerService extends Service {
      *  也可能直接就是 {type,...}。event 行上的类型名同样认。 */
     private void handleServerEvent(String eventName, String json) {
         try {
+            if (isSessionActivity(json)) lastActivityMs = android.os.SystemClock.elapsedRealtime();
             if (json != null && json.contains("message.part.updated")) return;
             boolean pollStatus = ServerManager.sseNeedsStatusPoll(json);
             String effectiveJson = json;
@@ -495,6 +502,14 @@ public class ServerService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "handle event error", e);
         }
+    }
+
+    /** 事件是否表示"会话在动" (消息增量/会话状态/审批/表单/提问)。
+     *  心跳类事件不含这些关键字, 不会让看门狗永远持锁。 */
+    static boolean isSessionActivity(String json) {
+        return json != null && (json.contains("\"message.") || json.contains("\"session.")
+                || json.contains("\"permission.") || json.contains("\"form.")
+                || json.contains("\"prompt.") || json.contains("\"tool."));
     }
 
     /** 通知快看护: 活跃 10s 一轮, 完全空闲退避到 60s, 只做"回复结束"和"待批准"两个提醒,
@@ -671,6 +686,10 @@ public class ServerService extends Service {
         boolean interactive = pm.isInteractive();
         boolean clientActive = server.clientActiveWithinMs(CLIENT_ACTIVE_MS);
         boolean busy = delta >= BUSY_TICKS;
+        // 近期收到过会话事件 = 有任务在动。2.x 下 status() 的 pending 未必可靠,
+        // 这条兜底保证"模型思考/流式生成"的静默 CPU 低阶段也不会被放锁冻死。
+        boolean recentActivity = lastActivityMs > 0
+                && android.os.SystemClock.elapsedRealtime() - lastActivityMs < ACTIVITY_HOLD_MS;
 
         if (interactive && MainActivity.foreground) {
             // 用户正在看: 不需要空闲判断。
@@ -705,9 +724,9 @@ public class ServerService extends Service {
             // 不会像旧版那样永远占着唤醒锁。
             // 关键: 后台审批必须用 hasPendingApproval (全局多目录) 而非 st.pending (仅最新会话)，
             // 否则子项目/非最新会话的待批会被判 idle → 3min 后放锁 → Doze 节流通知线程 → 漏弹
-            boolean hasPending = st.pending || hasPendingApproval;
+            boolean hasPending = st.pending || hasPendingApproval || recentActivity;
             if (hasPending) {
-                if (st.replying || busy || hasPendingApproval) {
+                if (st.replying || busy || hasPendingApproval || recentActivity) {
                     stalledMinutes = 0;
                 } else {
                     stalledMinutes++;
@@ -733,7 +752,8 @@ public class ServerService extends Service {
 
         // 还有未完成消息或待批时绝不参与失控强停: 息屏跑大型构建可能远超 FORCE_STOP_MINUTES。
         // 高 CPU + 无未完成消息 + 无待批 + 息屏 + 无客户端活动才是真的失控空转
-        if (busyMinutes >= FORCE_STOP_MINUTES && !clientActive && !st.pending && !hasPendingApproval) {
+        if (busyMinutes >= FORCE_STOP_MINUTES && !clientActive && !st.pending && !hasPendingApproval
+                && !recentActivity) {
             // 息屏 + 无客户端活动 + 非任务高 CPU → 失控进程, 强制停止防烧电
             Log.i(TAG, "runaway busy, forcing stop (busyMinutes=" + busyMinutes +
                     ", cpuDelta=" + delta + ")");

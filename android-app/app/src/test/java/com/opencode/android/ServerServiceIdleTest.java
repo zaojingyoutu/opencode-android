@@ -1,6 +1,8 @@
 package com.opencode.android;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -22,5 +24,19 @@ public class ServerServiceIdleTest {
         assertEquals(0, ServerService.idleAfterVisibleTick(false, true, false, false, 19));
         assertEquals(0, ServerService.idleAfterVisibleTick(false, false, true, false, 19));
         assertEquals(0, ServerService.idleAfterVisibleTick(false, false, false, true, 19));
+    }
+
+    @Test
+    public void sessionEventsCountAsActivity() {
+        // 2.2.2 事件帧里的会话活动必须被认出来: 否则息屏后看门狗误判空闲放锁, 容器被冻住
+        assertTrue(ServerService.isSessionActivity(
+                "{\"type\":\"message.part.updated\",\"location\":{},\"data\":{}}"));
+        assertTrue(ServerService.isSessionActivity("{\"type\":\"session.idle\"}"));
+        assertTrue(ServerService.isSessionActivity("{\"type\":\"permission.asked\"}"));
+        assertTrue(ServerService.isSessionActivity("{\"type\":\"form.created\"}"));
+        // 心跳/无关事件不能常驻持锁, 否则空闲自动停止永远不触发
+        assertFalse(ServerService.isSessionActivity("{\"type\":\"server-heartbeat\"}"));
+        assertFalse(ServerService.isSessionActivity("{}"));
+        assertFalse(ServerService.isSessionActivity(null));
     }
 }
