@@ -39,4 +39,15 @@ public class ServerServiceIdleTest {
         assertFalse(ServerService.isSessionActivity("{}"));
         assertFalse(ServerService.isSessionActivity(null));
     }
+
+    @Test
+    public void answeredRequestDropsItsNotificationEvenWhenAnotherIsPending() throws Exception {
+        // 批完 A 页面马上弹 B: 列表只剩 B, 已通知过的 A 必须被摘掉 (旧逻辑只在列表全空时才清)
+        java.util.Set<String> alive = ServerService.requestIds(new org.json.JSONArray(
+                "[{\"id\":\"per_b\"}]"));
+        assertEquals("per_b,", ServerService.pruneNotified("per_a,per_b,", alive));
+        assertEquals("", ServerService.pruneNotified("per_a,", alive));
+        assertEquals("per_b,", ServerService.pruneNotified("per_b,", alive));
+        assertEquals("", ServerService.pruneNotified("", alive));
+    }
 }

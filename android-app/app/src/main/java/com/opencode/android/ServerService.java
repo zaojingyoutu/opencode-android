@@ -579,26 +579,32 @@ public class ServerService extends Service {
             // 审批与提问同为"等用户才继续"的阻塞点, 任一存在都持锁 (防 Doze 漏通知)
             hasPendingApproval = (perms != null && perms.length() > 0)
                     || (quests != null && quests.length() > 0);
-            if (perms != null && perms.length() > 0) {
-                for (org.json.JSONObject req : ServerManager.pendingNotifications(perms, permissionNotifiedKey)) {
-                    permissionNotifiedKey += req.optString("id", "") + ",";
-                    notifyPermissionFromEvent(req);
+            if (perms != null) {
+                java.util.Set<String> alive = requestIds(perms);
+                if (alive.isEmpty()) {
+                    // perms==[] 即 server 亲口确认无待批, 直接撤横幅, 不再被 status() 成败卡住
+                    // (之前要求 sessionUpdated>0, status 拉取失败时横幅永久残留);
+                    // perms==null 才是拉取失败 (server 忙/挂), 不能撤 — 否则通知会闪一下就被清掉。
+                    // 也不能因为还有提问就跳过: 审批已批完时旧的审批横幅必须撤。
+                    clearPermissionReminder();
+                } else {
+                    prunePermissionReminders(alive);
+                    for (org.json.JSONObject req : ServerManager.pendingNotifications(perms, permissionNotifiedKey)) {
+                        permissionNotifiedKey += req.optString("id", "") + ",";
+                        notifyPermissionFromEvent(req);
+                    }
                 }
-            } else if (perms != null) {
-                // perms==[] 即 server 亲口确认无待批, 直接撤横幅, 不再被 status() 成败卡住
-                // (之前要求 sessionUpdated>0, status 拉取失败时横幅永久残留);
-                // perms==null 才是拉取失败 (server 忙/挂), 不能撤 — 否则通知会闪一下就被清掉。
-                // 也不能因为还有提问就跳过: 审批已批完时旧的审批横幅必须撤。
-                clearPermissionReminder();
             }
             if (quests != null) {
-                if (quests.length() > 0) {
+                java.util.Set<String> alive = requestIds(quests);
+                if (alive.isEmpty()) {
+                    clearQuestionReminder();
+                } else {
+                    pruneQuestionReminders(alive);
                     for (org.json.JSONObject req : ServerManager.pendingNotifications(quests, questionNotifiedKey)) {
                         questionNotifiedKey += req.optString("id", "") + ",";
                         notifyQuestionNeeded(req);
                     }
-                } else {
-                    clearQuestionReminder();
                 }
             }
         }
@@ -1127,6 +1133,54 @@ public class ServerService extends Service {
             for (int i = 0; i < 1024; i++) nm.cancel(NOTIF_ID_PERMISSION + i);
         } catch (Exception ignored) {
         }
+    }
+
+    /** 列表里所有请求 id */
+    static java.util.Set<String> requestIds(org.json.JSONArray arr) {
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        if (arr == null) return ids;
+        for (int i = 0; i < arr.length(); i++) {
+            org.json.JSONObject obj = arr.optJSONObject(i);
+            if (obj != null) ids.add(obj.optString("id", ""));
+        }
+        return ids;
+    }
+
+    /** notified ("a,b,") 里只留仍在 alive 中的 id, 返回同样格式的串 */
+    static String pruneNotified(String notified, java.util.Set<String> alive) {
+        StringBuilder keep = new StringBuilder();
+        if (notified == null || notified.isEmpty()) return "";
+        for (String id : notified.split(",")) {
+            if (!id.isEmpty() && alive.contains(id)) keep.append(id).append(',');
+        }
+        return keep.toString();
+    }
+
+    /** 已答复的请求即使还有别的新请求在排队, 也要撤掉自己的横幅和通知。
+     *  旧逻辑只在列表全空时整体清: "批完 A 页面马上弹 B" 会让 A 的通知一直挂着,
+     *  文案还是 A 的命令, 看着像多冒出一个审批。 */
+    private void prunePermissionReminders(java.util.Set<String> alive) {
+        if (permissionNotifiedKey.isEmpty()) return;
+        String keep = pruneNotified(permissionNotifiedKey, alive);
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        for (String id : permissionNotifiedKey.split(",")) {
+            if (id.isEmpty() || keep.contains(id + ",")) continue;
+            nm.cancel(permissionNotifId(id));
+            retractApproval(id);
+        }
+        permissionNotifiedKey = keep;
+    }
+
+    /** 提问同上: 答完一个还有下一个时, 旧的提问通知不能留 */
+    private void pruneQuestionReminders(java.util.Set<String> alive) {
+        if (questionNotifiedKey.isEmpty()) return;
+        String keep = pruneNotified(questionNotifiedKey, alive);
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        for (String id : questionNotifiedKey.split(",")) {
+            if (id.isEmpty() || keep.contains(id + ",")) continue;
+            nm.cancel(questionNotifId(id));
+        }
+        questionNotifiedKey = keep;
     }
 
     /** 发"AI 提问等你选"通知。2.0 的事件是 form.created，列表是 GET /api/form。
