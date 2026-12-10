@@ -40,14 +40,15 @@ public class ServerService extends Service {
     public static final String ACTION_PERM_REPLY = "com.opencode.android.action.PERM_REPLY";
     private static final String CHANNEL_ID = "opencode_server";
     private static final int NOTIF_ID = 1001;
-    /** 任务事件通知渠道 (回复完成/失败提醒): 用 v2 全新 ID。
+    /** 任务事件通知渠道 (回复完成/失败提醒): 用 v3 全新 ID。
      *  老渠道 opencode_task 在老版本里是 DEFAULT 级 (只进状态栏不弹横幅), 而 Android
      *  渠道一旦创建, 同 ID 删除重建在进程内不生效 (MIUI 实测 mOriginalImp 不变),
-     *  只能换新 ID 保证创建即 HIGH */
-    private static final String TASK_CHANNEL_ID = "opencode_task2";
+     *  只能换新 ID 保证创建即 HIGH。v3: 后台只有状态栏、不弹横幅的机器多半是渠道被
+     *  系统调成静默, 再换一次 ID 让设置回到 HIGH。 */
+    private static final String TASK_CHANNEL_ID = "opencode_task3";
     private static final int NOTIF_ID_TASK = 1002;
     /** 待批准提醒渠道 (AI 等用户批准工具调用): 高优先级横幅+声音, 与完成提醒分开便于分别管理 */
-    private static final String PERMISSION_CHANNEL_ID = "opencode_permission2";
+    private static final String PERMISSION_CHANNEL_ID = "opencode_permission3";
     private static final int NOTIF_ID_PERMISSION = 1003;
 
     // ---- 空闲看护参数 ----
@@ -162,11 +163,30 @@ public class ServerService extends Service {
     public void onCreate() {
         super.onCreate();
         Log.i(TAG, "onCreate");
+        current = this;
         server = ServerManager.get(this);
         createChannel();
         pm = (PowerManager) getSystemService(POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "opencode:server");
         wakeLock.setReferenceCounted(false);
+    }
+
+    /** 页面和服务的进程内直连通道: 前后台切换时补发/撤回审批提醒, 不走 Intent */
+    private static volatile ServerService current;
+
+    /** 回到前台: opencode 页面自己会画审批卡和结果, 后台留下的系统提醒全部撤掉。
+     *  再切后台会由 onAppBackground 重新补发。 */
+    static void onAppForeground() {
+        ServerService s = current;
+        if (s == null) return;
+        s.clearPermissionReminder();
+        s.clearQuestionReminder();
+    }
+
+    /** 切到后台: 已在待批的请求立刻补发系统通知 (前台不弹, 用户可能在看到审批前就切走了) */
+    static void onAppBackground() {
+        ServerService s = current;
+        if (s != null) s.requestForcedNotify();
     }
 
     @Override
@@ -468,7 +488,6 @@ public class ServerService extends Service {
                     }
                     String id = p.optString("id", "");
                     if (!permissionNotifiedKey.contains(id + ",")) {
-                        permissionNotifiedKey += id + ",";
                         // 同步置待批标志: SSE 健康时 HTTP 轮询会被短路跳过,
                         // 不在这里置位会导致 watchdog 误判空闲而放锁
                         hasPendingApproval = true;
@@ -488,7 +507,6 @@ public class ServerService extends Service {
                     }
                     String id = q.optString("id", "");
                     if (!questionNotifiedKey.contains(id + ",")) {
-                        questionNotifiedKey += id + ",";
                         hasPendingApproval = true;
                         lastQuestionState = PERM_NONEMPTY;
                         notifyQuestionNeeded(q);
@@ -590,7 +608,6 @@ public class ServerService extends Service {
                 } else {
                     prunePermissionReminders(alive);
                     for (org.json.JSONObject req : ServerManager.pendingNotifications(perms, permissionNotifiedKey)) {
-                        permissionNotifiedKey += req.optString("id", "") + ",";
                         notifyPermissionFromEvent(req);
                     }
                 }
@@ -602,7 +619,6 @@ public class ServerService extends Service {
                 } else {
                     pruneQuestionReminders(alive);
                     for (org.json.JSONObject req : ServerManager.pendingNotifications(quests, questionNotifiedKey)) {
-                        questionNotifiedKey += req.optString("id", "") + ",";
                         notifyQuestionNeeded(req);
                     }
                 }
@@ -797,6 +813,7 @@ public class ServerService extends Service {
     @Override
     public void onDestroy() {
         Log.i(TAG, "onDestroy");
+        if (current == this) current = null;
         stopWatchdog();
         stopDeviceBridge();
         releaseWakeLock();
@@ -874,6 +891,7 @@ public class ServerService extends Service {
     /** 回复结束提醒 (息屏/App 在后台时才发), 带会话标题和结果摘要, 点按打开 App 查看 */
     private void notifyReplyFinished(ServerManager.Status st) {
         try {
+            if (MainActivity.foreground) return; // 页面里看得到结果, 后台才需要提醒
             if (Build.VERSION.SDK_INT >= 33 &&
                     checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                             != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -1052,6 +1070,12 @@ public class ServerService extends Service {
     private void notifyPermissionFromEvent(org.json.JSONObject req) {
         try {
             ServerManager.PermissionNotice n = ServerManager.permissionNotice(req, lastSessionTitle);
+            if (MainActivity.foreground) {
+                // 前台: opencode 页面自己有审批卡, 再弹系统通知/画原生横幅就是重复两套。
+                // 不写 permissionNotifiedKey, 切后台时 onAppBackground 会补发。
+                return;
+            }
+            permissionNotifiedKey += n.id + ",";
             String dir = req.optString("__directory", "");
             if (dir.isEmpty()) dir = req.optString("directory", "");
             String sess = req.optString("sessionID", "");
@@ -1193,6 +1217,11 @@ public class ServerService extends Service {
                 return;
             }
             ServerManager.PermissionNotice n = ServerManager.questionNotice(req, lastSessionTitle);
+            if (MainActivity.foreground) {
+                // 前台页面的表单卡本身就是答题入口, 不再叠加系统通知
+                return;
+            }
+            questionNotifiedKey += n.id + ",";
             String dir = req.optString("__directory", "");
             if (dir.isEmpty()) dir = req.optString("directory", "");
             String sess = req.optString("sessionID", "");
@@ -1261,8 +1290,10 @@ public class ServerService extends Service {
         // 清理换 ID 前遗留的老渠道 (opencode_task, DEFAULT 级): 不删的话设置里会出现
         // 两个同名"任务提醒", 且老渠道的横幅/声音行为无法升级, 留着只会误导
         nm.deleteNotificationChannel("opencode_task");
+        nm.deleteNotificationChannel("opencode_task2");
         // 旧渠道没有声音，系统把它和前台通知收成一组后不再弹横幅。换新 id 才能带上声音
         nm.deleteNotificationChannel("opencode_permission");
+        nm.deleteNotificationChannel("opencode_permission2");
         // 完成提醒: HIGH = 亮屏时顶部横幅 (微信式) + 声音震动, 不再只在状态栏留一条
         makeAlertChannel(nm, TASK_CHANNEL_ID, "任务提醒",
                 "AI 回复完成/失败时提醒", new long[]{0, 300, 200, 300});

@@ -1717,6 +1717,8 @@ public class MainActivity extends Activity {
         super.onPause();
         foreground = false;
         if (approvalBanner == bannerSink) approvalBanner = null;
+        // 前台不弹系统提醒 (页面自己有卡片), 切后台补发: 用户可能在看到审批前就切走了
+        ServerService.onAppBackground();
         // 不暂停 WebView: 保留页面 DOM/滚动位置, 后台回来不闪白、不整页重载。
         // 后台耗电由 ServerService 看护兜底 (空闲释放唤醒锁 / 长时间空闲自动停止 server)。
         wasBackgrounded = true;
@@ -1731,7 +1733,8 @@ public class MainActivity extends Activity {
         super.onResume();
         foreground = true;
         approvalBanner = bannerSink;
-        ServerService.replayApprovals();
+        // 页面自己会画审批卡/结果: 进前台撤掉后台留下的系统通知和原生横幅, 避免同一件事两套 UI
+        ServerService.onAppForeground();
         embedded.noteClientActivity();
         // 从"所有文件访问"设置页返回: 授权后重启服务以生效公开项目目录
         boolean granted = Environment.isExternalStorageManager();
