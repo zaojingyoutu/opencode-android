@@ -1149,11 +1149,24 @@ public class ServerService extends Service {
         if (banner != null) banner.show(id, t, body, d, s);
     }
 
-    private static void retractApproval(String id) {
+    static void retractApproval(String id) {
         if (id == null) return;
         synchronized (openApprovals) { openApprovals.remove(id); }
         MainActivity.ApprovalBanner banner = MainActivity.approvalBanner;
         if (banner != null) banner.dismiss(id);
+    }
+
+    /** 未处理审批的快照 {id, 标题, 正文, 目录, 会话}，供页面切到对应会话后撤横幅 */
+    static String[][] openApprovalRows() {
+        synchronized (openApprovals) {
+            String[][] rows = new String[openApprovals.size()][];
+            int i = 0;
+            for (java.util.Map.Entry<String, String[]> e : openApprovals.entrySet()) {
+                String[] v = e.getValue();
+                rows[i++] = new String[]{e.getKey(), v[0], v[1], v[2], v[3]};
+            }
+            return rows;
+        }
     }
 
     private static void retractAllApprovals() {
@@ -1166,16 +1179,7 @@ public class ServerService extends Service {
     public static void replayApprovals() {
         MainActivity.ApprovalBanner banner = MainActivity.approvalBanner;
         if (banner == null) return;
-        String[][] rows;
-        synchronized (openApprovals) {
-            rows = new String[openApprovals.size()][];
-            int i = 0;
-            for (java.util.Map.Entry<String, String[]> e : openApprovals.entrySet()) {
-                String[] v = e.getValue();
-                rows[i++] = new String[]{e.getKey(), v[0], v[1], v[2], v[3]};
-            }
-        }
-        for (String[] r : rows) banner.show(r[0], r[1], r[2], r[3], r[4]);
+        for (String[] r : openApprovalRows()) banner.show(r[0], r[1], r[2], r[3], r[4]);
     }
 
     private static void replayOne(String id) {

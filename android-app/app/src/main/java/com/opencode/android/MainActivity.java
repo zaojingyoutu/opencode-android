@@ -344,6 +344,15 @@ public class MainActivity extends Activity {
                         }, 3000);
                     }
                 }
+                // 页面切到这个会话后会自己画审批卡, 两次延迟检查把它对应的页内横幅撤掉
+                handler.postDelayed(() -> reconcileBannersWithPage(), 1500);
+                handler.postDelayed(() -> reconcileBannersWithPage(), 4000);
+            }
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                super.doUpdateVisitedHistory(view, url, isReload);
+                // SPA 内部切换会话不会重新加载页面, 靠历史变更补一次检查
+                handler.postDelayed(() -> reconcileBannersWithPage(), 1500);
             }
             @Override
             public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view,
@@ -597,8 +606,26 @@ public class MainActivity extends Activity {
         }, 1000);
     }
 
-    private void addApprovalCard(String id, String title, String text, String dir, String session) {
-        if (!ServerService.isApprovalOpen(id)) return;
+    /** 页面已经画出对应审批卡后撤掉页内横幅, 避免同一件事两套 UI。
+     *  正文是 "AI 请求: <命令>", 页面卡里显示的正是命令本身, 用命令片段匹配 */
+    private void reconcileBannersWithPage() {
+        WebView wv = webView;
+        if (wv == null) return;
+        for (String[] r : ServerService.openApprovalRows()) {
+            final String id = r[0];
+            String text = r[2] == null ? "" : r[2];
+            String needle = text.startsWith("AI 请求: ") ? text.substring(7) : text;
+            if (needle.trim().isEmpty()) continue;
+            wv.evaluateJavascript(
+                    "(function(){try{return document.body&&document.body.innerText.indexOf("
+                            + org.json.JSONObject.quote(needle) + ")>=0?'1':'0'}catch(e){return '0'}})()",
+                    v -> {
+                        if (v != null && v.contains("1")) ServerService.retractApproval(id);
+                    });
+        }
+    }
+
+    private void addApprovalCard(String id, String title, String text, String dir, String session) {        if (!ServerService.isApprovalOpen(id)) return;
         if (contentRoot == null) return;
         if (approvalHost == null) {
             approvalHost = new LinearLayout(this);
