@@ -416,6 +416,9 @@ public class ServerService extends Service {
                     continue;
                 }
                 Log.i(TAG, "sse subscribed (" + url + ")");
+                // 新连接: 断线期间漏掉的 execution 结束事件不可知, 清空重来,
+                // 免得漏掉 succeeded 让唤醒锁永远不放 (漏的开始事件靠 st.pending/recentActivity 兜底)
+                executing.clear();
                 // 断线期间漏掉的 permission.asked 不会重放: 连上先全量对一次,
                 // 否则要等 6 轮心跳 (息屏约 6 分钟) 才轮询到已在待批的请求
                 requestForcedNotify();
@@ -469,6 +472,7 @@ public class ServerService extends Service {
             String eventDirectory = null;
             try {
                 org.json.JSONObject wrapper = new org.json.JSONObject(json);
+                trackExecution(wrapper.optString("type", eventName), wrapper.optJSONObject("data"));
                 org.json.JSONObject payload = wrapper.optJSONObject("payload");
                 if (payload != null) {
                     eventDirectory = wrapper.optString("directory", null);
@@ -526,6 +530,28 @@ public class ServerService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "handle event error", e);
         }
+    }
+
+    /** SSE 里已 started 未结束的执行 (按会话 id)。2.x 的 status() 只看最新会话,
+     *  别的会话在跑的任务看不见 → 息屏 3 分钟就被误判空闲放锁, 任务冻死。
+     *  断线重连会清空 (可能漏掉结束事件), 漏掉的开始事件由 st.pending/recentActivity 兜底 */
+    private final java.util.Set<String> executing =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+
+    private static boolean isExecutionStart(String type) {
+        return type != null && type.startsWith("session.execution.") && type.endsWith(".started");
+    }
+
+    private void trackExecution(String type, org.json.JSONObject data) {
+        if (type == null || !type.startsWith("session.execution.")) return;
+        String sid = data == null ? "" : data.optString("sessionID",
+                data.optString("sessionId", data.optString("id", "")));
+        if (isExecutionStart(type)) executing.add(sid);
+        else executing.remove(sid);
+    }
+
+    private boolean isExecuting() {
+        return !executing.isEmpty();
     }
 
     /** 事件是否表示"会话在动" (消息增量/会话状态/审批/表单/提问)。
@@ -719,6 +745,8 @@ public class ServerService extends Service {
         // 这条兜底保证"模型思考/流式生成"的静默 CPU 低阶段也不会被放锁冻死。
         boolean recentActivity = lastActivityMs > 0
                 && android.os.SystemClock.elapsedRealtime() - lastActivityMs < ACTIVITY_HOLD_MS;
+        // SSE 里 started 未结束的执行: 不管它在哪个会话, 都按"有任务在跑"处理
+        boolean executing = isExecuting();
 
         if (interactive && MainActivity.foreground) {
             // 用户正在看: 不需要空闲判断。
@@ -736,16 +764,23 @@ public class ServerService extends Service {
         notifDebug("hb lock=" + (wakeLock != null && wakeLock.isHeld() ? 1 : 0)
                 + " screen=" + (interactive ? 1 : 0) + " pending=" + st.pending
                 + " replying=" + st.replying + " approval=" + hasPendingApproval
-                + " recent=" + recentActivity + " idle=" + idleMinutes);
+                + " recent=" + recentActivity + " exec=" + executing
+                + " idle=" + idleMinutes);
 
         if (interactive) {
-            // 亮屏 (不在本 App 前台): 屏幕本身保证 CPU 活跃, 不需要唤醒锁。
-            // 空闲仍要累计, 否则"一直亮屏挂着别的 App"会让前台服务永远常驻
+            // 亮屏 (不在本 App 前台): 屏幕本身保证 CPU 活跃。
+            // 但有任务在跑时仍持锁: 用户随时息屏, 放锁后再抢回来可能赶不上,
+            // 且部分 ROM 把"持锁"当活跃信号, 减少后台被冻的概率
             busyMinutes = 0;
-            releaseWakeLock();
-            // status 拉取失败 (sessionUpdated<0, server 忙/挂) 不算空闲, 别把干活的 server 停掉
-            idleMinutes = idleAfterVisibleTick(busy, st.pending, hasPendingApproval,
-                    st.sessionUpdated < 0, idleMinutes);
+            if (executing) {
+                idleMinutes = 0;
+                acquireWakeLock();
+            } else {
+                releaseWakeLock();
+                // status 拉取失败 (sessionUpdated<0, server 忙/挂) 不算空闲, 别把干活的 server 停掉
+                idleMinutes = idleAfterVisibleTick(busy, st.pending, hasPendingApproval,
+                        st.sessionUpdated < 0, idleMinutes);
+            }
         } else if (busy) {
             // 息屏且有任务在跑 (有无未完成消息由下面 hasPending 分支判, 它同样持锁)
             idleMinutes = 0;
@@ -759,9 +794,9 @@ public class ServerService extends Service {
             // 不会像旧版那样永远占着唤醒锁。
             // 关键: 后台审批必须用 hasPendingApproval (全局多目录) 而非 st.pending (仅最新会话)，
             // 否则子项目/非最新会话的待批会被判 idle → 3min 后放锁 → Doze 节流通知线程 → 漏弹
-            boolean hasPending = st.pending || hasPendingApproval || recentActivity;
+            boolean hasPending = st.pending || hasPendingApproval || recentActivity || executing;
             if (hasPending) {
-                if (st.replying || busy || hasPendingApproval || recentActivity) {
+                if (st.replying || busy || hasPendingApproval || recentActivity || executing) {
                     stalledMinutes = 0;
                 } else {
                     stalledMinutes++;
@@ -788,7 +823,7 @@ public class ServerService extends Service {
         // 还有未完成消息或待批时绝不参与失控强停: 息屏跑大型构建可能远超 FORCE_STOP_MINUTES。
         // 高 CPU + 无未完成消息 + 无待批 + 息屏 + 无客户端活动才是真的失控空转
         if (busyMinutes >= FORCE_STOP_MINUTES && !clientActive && !st.pending && !hasPendingApproval
-                && !recentActivity) {
+                && !recentActivity && !executing) {
             // 息屏 + 无客户端活动 + 非任务高 CPU → 失控进程, 强制停止防烧电
             Log.i(TAG, "runaway busy, forcing stop (busyMinutes=" + busyMinutes +
                     ", cpuDelta=" + delta + ")");
