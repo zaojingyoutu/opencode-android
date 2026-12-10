@@ -63,7 +63,9 @@ OUT_APK="$APP_DIR/app/build/outputs/apk/debug/app-debug.apk"
 
 # 未显式传参时用 git 信息自动推导 (与 CI 同一算法: 同一 commit 得到同一版本号):
 #   versionName = 最近 vX.Y.Z tag; 恰好在 tag 上 → X.Y.Z, 否则 → X.Y.Z-r<自该 tag 起提交数>
-#   versionCode = 2200000 + 仓库总提交数 (单调递增;
+#   versionCode = 2210000 + 仓库总提交数 (单调递增;
+#   2026-12 由 2200000 升到 2210000: 手打正式测试包 2200210/2200211 已装机,
+#   按 2200000 自动推导的 CI 包会被判降级 (VERSION_DOWNGRADE), 抬基座硬盖过去;
 #   2026-10 由 2100000 升到 2200000: 已装机"外来" 9.9.0 包 versionCode=2100099
 #   (来源不明, 比本仓 2100093 高 6), 覆盖安装报 VERSION_DOWNGRADE, 升基座硬盖过去;
 #   此前 2026-09 有过 2000000→2100000 (外来 0.9.9-r4 污染 20000xx 区间),
@@ -103,7 +105,7 @@ fi
 
 if [ -z "$VERSION_CODE" ]; then
     total_cnt=$(git -C "$APP_DIR" rev-list --count HEAD)
-    VERSION_CODE=$((2200000 + total_cnt))
+    VERSION_CODE=$((2210000 + total_cnt))
 fi
 
 echo "=== Build Android APK ==="
