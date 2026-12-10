@@ -3,6 +3,13 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
+import org.tukaani.xz.LZMA2Options
+import org.tukaani.xz.XZOutputStream
+
+buildscript {
+    repositories { mavenCentral() }
+    dependencies { classpath("org.tukaani:xz:1.10") }
+}
 
 plugins {
     id("com.android.application") version "8.5.2"
@@ -86,6 +93,32 @@ fun download(url: String, dest: File) {
 }
 
 
+
+/** assets 里的 xz 压缩: 241MB 的 opencode 二进制 LZMA2 后约 85MB (deflate 只能到 121MB)。
+ *  APK 133MB → 92MB; 运行时由 ServerManager 用 XZInputStream 流式解压, 不落中间文件。 */
+fun xzCompress(src: File, dst: File) {
+    val rawLen = src.length()
+    val tmp = File(dst.absolutePath + ".part")
+    FileOutputStream(tmp).use { out ->
+        XZOutputStream(out, LZMA2Options(6)).use { xz ->
+            src.inputStream().use { it.copyTo(xz) }
+        }
+    }
+    // 解压一遍核对字节数: 压缩产物损坏只有在首次启动解压时才暴露, 那时应用起不来
+    var n = 0L
+    org.tukaani.xz.XZInputStream(tmp.inputStream()).use { input ->
+        val buf = ByteArray(256 * 1024)
+        while (true) {
+            val r = input.read(buf)
+            if (r < 0) break
+            n += r
+        }
+    }
+    require(n == rawLen) { "xz verify failed for ${dst.name}: $n != $rawLen" }
+    if (!tmp.renameTo(dst)) throw IllegalStateException("rename ${tmp.name} failed")
+    src.delete()
+    logger.lifecycle("xz: ${src.name} ${rawLen / 1048576}MB -> ${dst.length() / 1048576}MB")
+}
 
 fun runPython(script: String, vararg args: String) {
     val python = if (System.getProperty("os.name").lowercase().contains("win")) "python" else "python3"
@@ -218,19 +251,20 @@ val alpineLibApks = listOf(
 tasks.register("downloadRootfs") {
     description = "Build Alpine rootfs (opencode + git) into src/main/assets/opencode"
     val outputDir = opencodeAssetDir
+    // 两个产物在 assets 里都是 xz (base.tar.xz / opencode-bin.xz), 见 xzCompress:
+    // 原始 tar/ELF 用 deflate 只能压到一半, xz 能到 1/3, APK 因此从 133MB 降到 ~92MB。
+    val baseXz = File(outputDir.asFile, "base.tar.xz")
+    val binXz = File(outputDir.asFile, "opencode-bin.xz")
     outputs.dir(outputDir)
-    // 注意: 不用 .tar.gz 后缀 — AGP 打包 assets 时会把 .gz 资产解压并改名成 .tar,
-    // 这里直接产出纯 .tar, ServerManager 端按需解 gzip (探测 magic)。
-    outputs.file("$outputDir/base.tar")
-    outputs.file("$outputDir/opencode-bin")
+    outputs.file(baseXz)
+    outputs.file(binXz)
     outputs.file("$outputDir/version.txt")
     onlyIf {
         val v = File("$outputDir/version.txt")
         val recorded = if (v.exists()) {
             Regex("(?m)^opencode=(\\S+)").find(v.readText())?.groupValues?.get(1)
         } else null
-        recorded != opencodeVersion ||
-                !file("$outputDir/base.tar").exists() || !file("$outputDir/opencode-bin").exists()
+        recorded != opencodeVersion || !baseXz.exists() || !binXz.exists()
     }
     doLast {
         // 旧整包方案残留: rootfs.tar 已无人读取, 留在 assets 目录会被 AGP 自动打包
@@ -259,15 +293,16 @@ tasks.register("downloadRootfs") {
         val baseOut = File(outputDir.asFile, "base.tar")
         val binOut = File(outputDir.asFile, "opencode-bin")
         val versionFile = file("$outputDir/version.txt")
-        if (baseOut.exists()) {
+        if (baseXz.exists()) {
             bin.copyTo(binOut, overwrite = true)
             val old = if (versionFile.exists()) versionFile.readText() else ""
             val baseHash = Regex("(?m)^base=(\\S+)").find(old)?.groupValues?.get(1)
-                ?: sha8(baseOut)
+                ?: if (baseOut.exists()) sha8(baseOut) else ""
             val binHash = sha8(binOut)
+            xzCompress(binOut, binXz)
             versionFile.writeText("base=$baseHash\nbin=$binHash\nopencode=$tag\n")
             logger.lifecycle("opencode bin updated (base=$baseHash bin=$binHash opencode=$tag): " +
-                    "${binOut.length()} bytes")
+                    "${binXz.length()} bytes xz")
             return@doLast
         }
 
@@ -316,10 +351,11 @@ tasks.register("downloadRootfs") {
         // ServerManager 分别比对: base 变了才整删重装, 只有 bin 变则原位覆盖。
         val baseHash = sha8(baseOut)
         val binHash = sha8(binOut)
-        file("$outputDir/version.txt")
-            .writeText("base=$baseHash\nbin=$binHash\nopencode=$tag\n")
+        xzCompress(baseOut, baseXz)
+        xzCompress(binOut, binXz)
+        versionFile.writeText("base=$baseHash\nbin=$binHash\nopencode=$tag\n")
         logger.lifecycle("rootfs ready (base=$baseHash bin=$binHash opencode=$tag): " +
-                "${baseOut.name} ${baseOut.length()} bytes, ${binOut.name} ${binOut.length()} bytes")
+                "${baseXz.name} ${baseXz.length()} bytes, ${binXz.name} ${binXz.length()} bytes")
     }
 }
 
@@ -396,6 +432,10 @@ android {
             signingConfig = signingConfigs.getByName("release")
         }
     }
+    // 资产本身已是 xz (再 deflate 一次毫无收益, 只会让打包多花几分钟)
+    androidResources {
+        noCompress += "xz"
+    }
     packagingOptions {
         jniLibs {
             // proot 及其 loader 是 bionic/静态 ELF 可执行文件 (伪装成 lib*.so 放 jniLibs):
@@ -411,6 +451,8 @@ android {
 }
 
 dependencies {
+    // assets 里的 opencode 二进制/基础系统用 xz 压缩 (241MB→84MB), 首次启动流式解压
+    implementation("org.tukaani:xz:1.10")
     // 纯 JVM 单元测试 (ServerManager 的 JSON 解析等纯函数)。
     // org.json 用真实现: 单测跑在 JVM 上, android.jar 里的 org.json 只是抛异常的 stub
     testImplementation("junit:junit:4.13.2")

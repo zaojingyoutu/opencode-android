@@ -53,10 +53,10 @@ public class ServerManager {
      *  窗口太小会把活任务误判成孤儿 → 看护线程放锁 → CPU 休眠 → 任务被冻死 */
     private static final long REPLY_FRESH_MS = 20 * 60_000L;
     private static final String ASSET_VERSION = "opencode/version.txt";
-    /** 基础系统 (minirootfs + git + libs + 证书), ~26MB */
-    private static final String ASSET_BASE = "opencode/base.tar";
-    /** opencode 独立二进制, ~190MB, 升级时可原位覆盖保留用户安装的工具 */
-    private static final String ASSET_BIN = "opencode/opencode-bin";
+    /** 基础系统 (minirootfs + git + libs + 证书), 26MB, xz 后 7.5MB */
+    private static final String ASSET_BASE = "opencode/base.tar.xz";
+    /** opencode 独立二进制, 241MB, xz 后 84MB, 升级时可原位覆盖保留用户安装的工具 */
+    private static final String ASSET_BIN = "opencode/opencode-bin.xz";
     /** rootfs 内二进制路径 (相对 rootfs 根) */
     private static final String BIN_REL_PATH = "usr/local/bin/opencode";
     /** rootfs 内两个版本标记文件名 */
@@ -1497,7 +1497,7 @@ public class ServerManager {
 
         if (action == EnsureAction.FULL_EXTRACT) {
             if (progress != null) {
-                progress.onProgress("正在解压内置运行环境 (首次约需 30 秒)...");
+                progress.onProgress("正在解压内置运行环境 (首次约需 1 分钟)...");
             }
             if (rootfs.exists()) deleteRecursive(rootfs);
             rootfs.mkdirs();
@@ -1506,7 +1506,7 @@ public class ServerManager {
                 totalSize = ctx.getAssets().openFd(ASSET_BASE).getLength();
             } catch (Exception ignored) {
             }
-            extractTarGz(countedStream(ctx.getAssets().open(ASSET_BASE), progress, totalSize), rootfs);
+            extractTarGz(xzIn(countedStream(ctx.getAssets().open(ASSET_BASE), progress, totalSize)), rootfs);
             writeMarker(rootfs, MARKER_BASE, marks[0]);
             Log.i(TAG, "base extracted, version=" + marks[0]);
         }
@@ -1515,7 +1515,7 @@ public class ServerManager {
             if (action == EnsureAction.BIN_ONLY && progress != null) {
                 progress.onProgress("正在更新内置 opencode...");
             }
-            installBin(ctx.getAssets().open(ASSET_BIN), binPath);
+            installBin(xzIn(ctx.getAssets().open(ASSET_BIN)), binPath);
             writeMarker(rootfs, MARKER_BIN, marks[1]);
             Log.i(TAG, "opencode bin installed, version=" + marks[1]);
         }
@@ -1597,6 +1597,12 @@ public class ServerManager {
             setReadable(binPath);
             tmp.delete();
         }
+    }
+
+    /** assets 里的 rootfs 是 xz 压缩 (二进制 241MB→84MB); 流式解码, 不落中间文件。
+     *  限 64MB 字典/内存, 远高于实际 8MB, 也挡住畸形资产把堆吃满 */
+    private static InputStream xzIn(InputStream in) throws IOException {
+        return new org.tukaani.xz.XZInputStream(in, 64 * 1024);
     }
 
     /** 包装输入流按字节计数上报进度 (每 8MB 一次); 总大小取不到时只报 MB 数 */

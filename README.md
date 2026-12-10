@@ -69,8 +69,8 @@ cd android-app
   启动时提取到 `files/opencode/proot/` 并通过 `LD_LIBRARY_PATH` 加载
 - server 默认只监听 127.0.0.1, 不暴露到局域网; 需要大屏使用可在通知栏/设置面板
   开启局域网访问 (此时绑 0.0.0.0, 带 HTTP Basic 认证, 密码首启随机生成)
-- 容器运行时拆成两份 (增量升级): `base.tar` (minirootfs+git+libs+certs, ~26MB) +
-  `opencode-bin` (独立二进制)。打进包里的程序版本默认 `v2.2.2`，可用 `-PopencodeVersion=vX.Y.Z` 更换。
+- 容器运行时拆成两份 (增量升级): `base.tar.xz` (minirootfs+git+libs+certs, 26MB→7.5MB) +
+  `opencode-bin.xz` (独立二进制, 241MB→84MB)。打进包里的程序版本默认 `v2.2.2`，可用 `-PopencodeVersion=vX.Y.Z` 更换。
   升级时只有二进制变化则原位覆盖, 用户在容器内 `apk add` 的工具全部保留; 基础系统变化才整删重装
 - 容器目录映射:
   - `/workspace` = 手机存储 `/sdcard/opencode`
@@ -121,10 +121,11 @@ cd android-app
 
 构建任务:
 - `downloadRootfs`: 按 `-PopencodeVersion`（默认 `v2.2.2`）下载对应的 linux-arm64-musl 程序。
-  `version.txt` 里记录的已经是这个版本、且 `base.tar` 和 `opencode-bin` 都在时才跳过。
-  基础系统已在时只替换 `opencode-bin` 并更新二进制指纹，不重做 `base.tar`。
+  `version.txt` 里记录的已经是这个版本、且 `base.tar.xz` 和 `opencode-bin.xz` 都在时才跳过。
+  基础系统已在时只替换 `opencode-bin.xz` 并更新二进制指纹，不重做 `base.tar.xz`。
   基础系统缺失时才下载 alpine-minirootfs、git 与 libcurl 依赖 (alpine v3.24)，
-  用 `scripts/build_rootfs.py` 组装 `base.tar`
+  用 `scripts/build_rootfs.py` 组装 `base.tar`，最后两者都用 LZMA2 压成 `.xz`
+  (deflate 只能压到一半，xz 到三分之一，APK 因此从 133MB 降到 93MB)
 - `downloadProot`: 下载 termux 的 proot 及依赖 deb, 用 `scripts/prepare_proot.py` 解出
   `jniLibs/arm64-v8a/libproot*.so` 与 `assets/opencode/proot/*.so`
 
@@ -148,7 +149,7 @@ sh scripts/build-all.sh              # 正式 debug 包
 ```
 android-app/          Android APP (WebView 前端 + 内置容器管理)
 android-app/app/src/main/jniLibs/arm64-v8a/libproot*.so  proot + loader (git 忽略, 构建时下载)
-android-app/app/src/main/assets/opencode/                 base.tar + opencode-bin + version.txt + proot 库 (git 忽略)
+android-app/app/src/main/assets/opencode/                 base.tar.xz + opencode-bin.xz + version.txt + proot 库 (git 忽略)
 android-app/app/src/main/assets/inject/lan.js            Web UI 热注入 (局域网访问设置节)
  (终端 ghostty 光标残留补丁在 MainActivity shouldInterceptRequest 运行时拦截改写)
 scripts/
