@@ -578,31 +578,48 @@ public class MainActivity extends Activity {
         setContentView(contentRoot);
     }
 
-    /** 页面顶部的审批条。系统在本应用处于前台时不弹横幅，按钮仍直接回复。 */
+    /** 页面顶部的审批条。系统在本应用处于前台时不弹横幅，按钮仍直接回复。
+     *  页面自己已经画出审批卡 (当前正看着这个会话) 时不再叠加: 延迟 1 秒等页面渲染,
+     *  再问一次服务端该请求是否仍待处理 + 页面里有没有审批卡。 */
     public void show(String id, String title, String text, String dir, String session) {
-        runOnUiThread(() -> {
-            if (contentRoot == null || id == null || id.isEmpty()) return;
-            if (approvalHost == null) {
-                approvalHost = new LinearLayout(this);
-                approvalHost.setOrientation(LinearLayout.VERTICAL);
-                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-                lp.gravity = android.view.Gravity.TOP;
-                lp.topMargin = dp(8);
-                lp.leftMargin = dp(12);
-                lp.rightMargin = dp(12);
-                approvalHost.setLayoutParams(lp);
-                contentRoot.addView(approvalHost);
-            }
-            View existing = approvalHost.findViewWithTag(id);
-            if (existing != null) {
-                setTreeClickable(existing, true);
-                approvalHost.bringToFront();
+        if (id == null || id.isEmpty()) return;
+        handler.postDelayed(() -> {
+            if (!ServerService.isApprovalOpen(id)) return;
+            WebView wv = webView;
+            if (wv == null) {
+                addApprovalCard(id, title, text, dir, session);
                 return;
             }
-            approvalHost.addView(approvalCard(id, title, text, dir, session));
+            wv.evaluateJavascript("(function(){try{return document.querySelector('[data-kind=\"permission\"]')?'1':'0'}catch(e){return '0'}})()", v -> {
+                if (v != null && v.contains("1")) return;
+                addApprovalCard(id, title, text, dir, session);
+            });
+        }, 1000);
+    }
+
+    private void addApprovalCard(String id, String title, String text, String dir, String session) {
+        if (!ServerService.isApprovalOpen(id)) return;
+        if (contentRoot == null) return;
+        if (approvalHost == null) {
+            approvalHost = new LinearLayout(this);
+            approvalHost.setOrientation(LinearLayout.VERTICAL);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+            lp.gravity = android.view.Gravity.TOP;
+            lp.topMargin = dp(8);
+            lp.leftMargin = dp(12);
+            lp.rightMargin = dp(12);
+            approvalHost.setLayoutParams(lp);
+            contentRoot.addView(approvalHost);
+        }
+        View existing = approvalHost.findViewWithTag(id);
+        if (existing != null) {
+            setTreeClickable(existing, true);
             approvalHost.bringToFront();
-        });
+            return;
+        }
+        approvalHost.addView(approvalCard(id, title, text, dir, session));
+        approvalHost.bringToFront();
     }
 
     public void dismiss(String id) {
@@ -1733,8 +1750,10 @@ public class MainActivity extends Activity {
         super.onResume();
         foreground = true;
         approvalBanner = bannerSink;
-        // 页面自己会画审批卡/结果: 进前台撤掉后台留下的系统通知和原生横幅, 避免同一件事两套 UI
+        // 页面自己会画审批卡/结果: 进前台撤掉后台留下的系统通知; 页内横幅由
+        // replayApprovals 重画 (页面已有审批卡的不叠)
         ServerService.onAppForeground();
+        ServerService.replayApprovals();
         embedded.noteClientActivity();
         // 从"所有文件访问"设置页返回: 授权后重启服务以生效公开项目目录
         boolean granted = Environment.isExternalStorageManager();

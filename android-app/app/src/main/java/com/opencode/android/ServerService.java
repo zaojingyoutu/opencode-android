@@ -174,19 +174,25 @@ public class ServerService extends Service {
     /** 页面和服务的进程内直连通道: 前后台切换时补发/撤回审批提醒, 不走 Intent */
     private static volatile ServerService current;
 
-    /** 回到前台: opencode 页面自己会画审批卡和结果, 后台留下的系统提醒全部撤掉。
-     *  再切后台会由 onAppBackground 重新补发。 */
+    /** 回到前台: 撤掉后台留下的系统通知和页内横幅, 页面自己会画审批卡和结果。
+     *  openApprovals 保留: 页面若停在别的会话, replayApprovals 仍会用横幅兜底。 */
     static void onAppForeground() {
         ServerService s = current;
         if (s == null) return;
-        s.clearPermissionReminder();
+        s.clearPermissionNotifications();
         s.clearQuestionReminder();
+        MainActivity.ApprovalBanner banner = MainActivity.approvalBanner;
+        if (banner != null) banner.dismissAll();
+        s.notifDebug("app foreground");
     }
 
     /** 切到后台: 已在待批的请求立刻补发系统通知 (前台不弹, 用户可能在看到审批前就切走了) */
     static void onAppBackground() {
         ServerService s = current;
-        if (s != null) s.requestForcedNotify();
+        if (s != null) {
+            s.notifDebug("app background, 强制对账");
+            s.requestForcedNotify();
+        }
     }
 
     @Override
@@ -533,7 +539,8 @@ public class ServerService extends Service {
     /** 通知快看护: 活跃 10s 一轮, 完全空闲退避到 60s, 只做"回复结束"和"待批准"两个提醒,
      *  与 60s 空闲看护解耦。分开后快回复 (几秒~1 分钟) 也不会漏完成通知。
      *  SSE 健康时周期轮询会被短路 (HTTP 全免, 边沿由事件直接驱动), 每 6 轮一次心跳兜底。
-     *  注意: 不做前台抑制 — 应用内触发的审批/完成也要弹 (用户明确要求), 去重靠边沿+key */
+     *  注意: 前台不发系统通知 (页面自己有卡片), 切后台由 onAppBackground 强制补一轮;
+     *  去重靠边沿+permissionNotifiedKey */
     private void notifyTick() {
         notifyTick(false);
     }
@@ -1037,6 +1044,27 @@ public class ServerService extends Service {
         // 部分系统把顶部横幅做成单独开关，默认关掉。显式要求这条可以悬浮
         n.extras.putBoolean("miui.enableFloat", true);
         nm.notify(notifId, n);
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel ch = nm.getNotificationChannel(PERMISSION_CHANNEL_ID);
+            notifDebug("perm post req=" + reqId + " fg=" + MainActivity.foreground
+                    + " notifyEnabled=" + nm.areNotificationsEnabled()
+                    + " importance=" + (ch == null ? -1 : ch.getImportance())
+                    + " sound=" + (ch != null && ch.getSound() != null)
+                    + " dnd=" + nm.getCurrentInterruptionFilter());
+        }
+    }
+
+    /** 诊断: 写 /sdcard/opencode/notif-debug.log (工具容器里能直接读), 查后台为何不弹横幅。
+     *  shortcut: 临时诊断, 定位后删掉 */
+    private void notifDebug(String msg) {
+        try {
+            java.io.FileWriter w = new java.io.FileWriter(new java.io.File(
+                    android.os.Environment.getExternalStorageDirectory(), "opencode/notif-debug.log"), true);
+            w.write(new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date()) + " " + msg + "\n");
+            w.close();
+        } catch (Exception ignored) {
+        }
     }
 
     /** 请求 id → 通知栏 id: 基准 + 哈希, 保证同一请求稳定占位, 不同请求互不覆盖 */
@@ -1070,21 +1098,25 @@ public class ServerService extends Service {
     private void notifyPermissionFromEvent(org.json.JSONObject req) {
         try {
             ServerManager.PermissionNotice n = ServerManager.permissionNotice(req, lastSessionTitle);
-            if (MainActivity.foreground) {
-                // 前台: opencode 页面自己有审批卡, 再弹系统通知/画原生横幅就是重复两套。
-                // 不写 permissionNotifiedKey, 切后台时 onAppBackground 会补发。
-                return;
-            }
-            permissionNotifiedKey += n.id + ",";
             String dir = req.optString("__directory", "");
             if (dir.isEmpty()) dir = req.optString("directory", "");
             String sess = req.optString("sessionID", "");
             if (sess.isEmpty()) sess = req.optString("sessionId", "");
             if (sess.isEmpty()) sess = req.optString("session_id", "");
+            // 页内横幅先记上: 页面(可能停在别的会话/别的页面)没画审批卡时靠它兜底,
+            // 页面自己画了卡则由 MainActivity 的延迟检查跳过, 不叠两套
             publishApproval(n.id, n.title, n.text, dir, sess);
+            if (MainActivity.foreground) {
+                // 前台不发系统通知: 页面里能看到; 也不写 permissionNotifiedKey,
+                // 切后台时 onAppBackground 会补发
+                notifDebug("perm fg-skip req=" + n.id);
+                return;
+            }
+            permissionNotifiedKey += n.id + ",";
             if (Build.VERSION.SDK_INT >= 33 &&
                     checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                             != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                notifDebug("perm skipped req=" + n.id + " 没有通知权限");
                 return;
             }
             postPermissionNotification(n.id, n.title, n.text, dir.isEmpty() ? null : dir, sess.isEmpty() ? null : sess);
@@ -1092,6 +1124,14 @@ public class ServerService extends Service {
                     + (dir.isEmpty() ? "" : " dir=" + dir) + (sess.isEmpty() ? "" : " sess=" + sess) + ")");
         } catch (Exception e) {
             Log.w(TAG, "permission notify failed", e);
+        }
+    }
+
+    /** 该审批是否仍待处理 (页内横幅延迟显示前复查, 避免已答完的卡又冒出来) */
+    static boolean isApprovalOpen(String id) {
+        if (id == null) return false;
+        synchronized (openApprovals) {
+            return openApprovals.containsKey(id);
         }
     }
 
@@ -1146,17 +1186,22 @@ public class ServerService extends Service {
         if (v != null) banner.show(id, v[0], v[1], v[2], v[3]);
     }
 
-    /** 待批准请求已处理/用户回到 App: 撤掉提醒 (未点开过的还会留在通知栏, 正好当常驻提示) */
-    private void clearPermissionReminder() {
-        retractAllApprovals();
+    /** 回到前台: 撤掉系统通知, 但保留 openApprovals — 页面若停在别的会话,
+     *  由 replayApprovals 继续用页内横幅兜底 */
+    private void clearPermissionNotifications() {
         if (permissionNotifiedKey.isEmpty()) return;
         permissionNotifiedKey = "";
         try {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            // 待批准通知可能并存多条 (不同请求 id → 不同通知 id), 全清
             for (int i = 0; i < 1024; i++) nm.cancel(NOTIF_ID_PERMISSION + i);
         } catch (Exception ignored) {
         }
+    }
+
+    /** 待批准请求已处理/用户回到 App: 撤掉提醒 (未点开过的还会留在通知栏, 正好当常驻提示) */
+    private void clearPermissionReminder() {
+        retractAllApprovals();
+        clearPermissionNotifications();
     }
 
     /** 列表里所有请求 id */
@@ -1184,15 +1229,22 @@ public class ServerService extends Service {
      *  旧逻辑只在列表全空时整体清: "批完 A 页面马上弹 B" 会让 A 的通知一直挂着,
      *  文案还是 A 的命令, 看着像多冒出一个审批。 */
     private void prunePermissionReminders(java.util.Set<String> alive) {
-        if (permissionNotifiedKey.isEmpty()) return;
-        String keep = pruneNotified(permissionNotifiedKey, alive);
+        // 前台不发系统通知, permissionNotifiedKey 为空; 但页内横幅的 openApprovals 仍要按
+        // 待批列表对账, 否则回到前台 replayApprovals 会把已答完的卡又画出来
+        java.util.List<String> known = new java.util.ArrayList<>();
+        if (!permissionNotifiedKey.isEmpty()) {
+            for (String id : permissionNotifiedKey.split(",")) {
+                if (!id.isEmpty()) known.add(id);
+            }
+        }
+        synchronized (openApprovals) { known.addAll(openApprovals.keySet()); }
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        for (String id : permissionNotifiedKey.split(",")) {
-            if (id.isEmpty() || keep.contains(id + ",")) continue;
+        for (String id : known) {
+            if (alive.contains(id)) continue;
             nm.cancel(permissionNotifId(id));
             retractApproval(id);
         }
-        permissionNotifiedKey = keep;
+        permissionNotifiedKey = pruneNotified(permissionNotifiedKey, alive);
     }
 
     /** 提问同上: 答完一个还有下一个时, 旧的提问通知不能留 */
