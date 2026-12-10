@@ -731,6 +731,12 @@ public class ServerService extends Service {
         }
 
         ServerManager.Status st = server.status();
+        // 后台任务被冻住的定位手段: 每 60s 记一行心跳, 带唤醒锁状态。
+        // 日志断档 = 进程被系统冻住 (锁还持着也断 = ROM 强冻, 不是代码放锁)
+        notifDebug("hb lock=" + (wakeLock != null && wakeLock.isHeld() ? 1 : 0)
+                + " screen=" + (interactive ? 1 : 0) + " pending=" + st.pending
+                + " replying=" + st.replying + " approval=" + hasPendingApproval
+                + " recent=" + recentActivity + " idle=" + idleMinutes);
 
         if (interactive) {
             // 亮屏 (不在本 App 前台): 屏幕本身保证 CPU 活跃, 不需要唤醒锁。
