@@ -63,20 +63,6 @@ public class MainActivity extends Activity {
     private boolean wasBackgrounded = false;
     /** App 是否在前台 (供 ServerService 看护线程判断"用户是否在看", 决定要不要发完成通知) */
     public static volatile boolean foreground;
-    /** 人正在看页面时，系统不弹顶部横幅。由页面自己在顶部显示同一条审批。 */
-    public interface ApprovalBanner {
-        void show(String id, String title, String text, String dir, String session);
-        void dismiss(String id);
-        void dismissAll();
-    }
-    public static volatile ApprovalBanner approvalBanner;
-    private final ApprovalBanner bannerSink = new ApprovalBanner() {
-        @Override public void show(String id, String title, String text, String dir, String session) {
-            MainActivity.this.show(id, title, text, dir, session);
-        }
-        @Override public void dismiss(String id) { MainActivity.this.dismiss(id); }
-        @Override public void dismissAll() { MainActivity.this.dismissAll(); }
-    };
     private boolean pendingFileChooser = false;
     /** 刚从文件选择器返回: 短时间内的回前台不做对齐/刷新 (选附件不该打断页面) */
     private boolean skipResyncOnce = false;
@@ -224,7 +210,6 @@ public class MainActivity extends Activity {
     }
 
     private FrameLayout contentRoot;
-    private LinearLayout approvalHost;
 
     private void buildUI() {
         contentRoot = new FrameLayout(this);
@@ -344,15 +329,6 @@ public class MainActivity extends Activity {
                         }, 3000);
                     }
                 }
-                // 页面切到这个会话后会自己画审批卡, 两次延迟检查把它对应的页内横幅撤掉
-                handler.postDelayed(() -> reconcileBannersWithPage(), 1500);
-                handler.postDelayed(() -> reconcileBannersWithPage(), 4000);
-            }
-            @Override
-            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
-                super.doUpdateVisitedHistory(view, url, isReload);
-                // SPA 内部切换会话不会重新加载页面, 靠历史变更补一次检查
-                handler.postDelayed(() -> reconcileBannersWithPage(), 1500);
             }
             @Override
             public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view,
@@ -585,176 +561,6 @@ public class MainActivity extends Activity {
         contentRoot.addView(startupOverlay);
 
         setContentView(contentRoot);
-    }
-
-    /** 页面顶部的审批条。系统在本应用处于前台时不弹横幅，按钮仍直接回复。
-     *  页面自己已经画出审批卡 (当前正看着这个会话) 时不再叠加: 延迟 1 秒等页面渲染,
-     *  再问一次服务端该请求是否仍待处理 + 页面里有没有审批卡。 */
-    public void show(String id, String title, String text, String dir, String session) {
-        if (id == null || id.isEmpty()) return;
-        handler.postDelayed(() -> {
-            if (!ServerService.isApprovalOpen(id)) return;
-            WebView wv = webView;
-            if (wv == null) {
-                addApprovalCard(id, title, text, dir, session);
-                return;
-            }
-            wv.evaluateJavascript("(function(){try{return document.querySelector('[data-kind=\"permission\"]')?'1':'0'}catch(e){return '0'}})()", v -> {
-                if (v != null && v.contains("1")) return;
-                addApprovalCard(id, title, text, dir, session);
-            });
-        }, 1000);
-    }
-
-    /** 页面已经画出对应审批卡后撤掉页内横幅, 避免同一件事两套 UI。
-     *  正文是 "AI 请求: <命令>", 页面卡里显示的正是命令本身, 用命令片段匹配 */
-    private void reconcileBannersWithPage() {
-        WebView wv = webView;
-        if (wv == null) return;
-        for (String[] r : ServerService.openApprovalRows()) {
-            final String id = r[0];
-            String text = r[2] == null ? "" : r[2];
-            String needle = text.startsWith("AI 请求: ") ? text.substring(7) : text;
-            if (needle.trim().isEmpty()) continue;
-            wv.evaluateJavascript(
-                    "(function(){try{return document.body&&document.body.innerText.indexOf("
-                            + org.json.JSONObject.quote(needle) + ")>=0?'1':'0'}catch(e){return '0'}})()",
-                    v -> {
-                        if (v != null && v.contains("1")) ServerService.retractApproval(id);
-                    });
-        }
-    }
-
-    private void addApprovalCard(String id, String title, String text, String dir, String session) {        if (!ServerService.isApprovalOpen(id)) return;
-        if (contentRoot == null) return;
-        if (approvalHost == null) {
-            approvalHost = new LinearLayout(this);
-            approvalHost.setOrientation(LinearLayout.VERTICAL);
-            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-            lp.gravity = android.view.Gravity.TOP;
-            lp.topMargin = dp(8);
-            lp.leftMargin = dp(12);
-            lp.rightMargin = dp(12);
-            approvalHost.setLayoutParams(lp);
-            contentRoot.addView(approvalHost);
-        }
-        View existing = approvalHost.findViewWithTag(id);
-        if (existing != null) {
-            setTreeClickable(existing, true);
-            approvalHost.bringToFront();
-            return;
-        }
-        approvalHost.addView(approvalCard(id, title, text, dir, session));
-        approvalHost.bringToFront();
-    }
-
-    public void dismiss(String id) {
-        runOnUiThread(() -> {
-            if (approvalHost == null || id == null) return;
-            View card = approvalHost.findViewWithTag(id);
-            if (card != null) approvalHost.removeView(card);
-        });
-    }
-
-    public void dismissAll() {
-        runOnUiThread(() -> {
-            if (approvalHost != null) approvalHost.removeAllViews();
-        });
-    }
-
-    private View approvalCard(String id, String title, String text, String dir, String session) {
-        LinearLayout card = new LinearLayout(this);
-        card.setTag(id);
-        card.setClickable(true);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xF2FFFFFF);
-        bg.setCornerRadius(dp(16));
-        card.setBackground(bg);
-        card.setElevation(dp(10));
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        clp.bottomMargin = dp(8);
-        card.setLayoutParams(clp);
-
-        TextView heading = new TextView(this);
-        heading.setText("需要批准 · " + (title == null ? "" : title));
-        heading.setTextColor(0xFF111111);
-        heading.setTextSize(15);
-        heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        card.addView(heading);
-
-        TextView body = new TextView(this);
-        body.setText(text == null ? "" : text);
-        body.setTextColor(0xFF333333);
-        body.setTextSize(13);
-        body.setMaxLines(3);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        blp.topMargin = dp(4);
-        body.setLayoutParams(blp);
-        card.addView(body);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(android.view.Gravity.END);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rlp.topMargin = dp(10);
-        row.setLayoutParams(rlp);
-        TextView reject = approvalChip("拒绝", 0xFFC0392B);
-        TextView approve = approvalChip("批准", 0xFF1F8A3B);
-        reject.setOnClickListener(v -> {
-            reject.setClickable(false);
-            approve.setClickable(false);
-            sendApproval(id, "reject", dir, session);
-        });
-        approve.setOnClickListener(v -> {
-            approve.setClickable(false);
-            reject.setClickable(false);
-            sendApproval(id, "once", dir, session);
-        });
-        row.addView(reject);
-        row.addView(approve);
-        card.addView(row);
-        return card;
-    }
-
-    private TextView approvalChip(String label, int color) {
-        TextView tv = new TextView(this);
-        tv.setText(label);
-        tv.setTextColor(0xFFFFFFFF);
-        tv.setTextSize(14);
-        tv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(18), dp(8), dp(18), dp(8));
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(color);
-        d.setCornerRadius(dp(20));
-        tv.setBackground(d);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = dp(8);
-        tv.setLayoutParams(lp);
-        return tv;
-    }
-
-    private void setTreeClickable(View v, boolean clickable) {
-        v.setClickable(clickable);
-        if (v instanceof android.view.ViewGroup) {
-            android.view.ViewGroup g = (android.view.ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) setTreeClickable(g.getChildAt(i), clickable);
-        }
-    }
-
-    private void sendApproval(String id, String reply, String dir, String session) {
-        Intent i = new Intent(this, ServerService.class).setAction(ServerService.ACTION_PERM_REPLY);
-        i.putExtra("perm_id", id);
-        i.putExtra("perm_reply", reply);
-        if (dir != null && !dir.isEmpty()) i.putExtra("perm_dir", dir);
-        if (session != null && !session.isEmpty()) i.putExtra("perm_session", session);
-        startService(i);
     }
 
     /** 显示启动覆盖层 */
@@ -1760,7 +1566,6 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         foreground = false;
-        if (approvalBanner == bannerSink) approvalBanner = null;
         // 前台不弹系统提醒 (页面自己有卡片), 切后台补发: 用户可能在看到审批前就切走了
         ServerService.onAppBackground();
         // 不暂停 WebView: 保留页面 DOM/滚动位置, 后台回来不闪白、不整页重载。
@@ -1776,11 +1581,8 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         foreground = true;
-        approvalBanner = bannerSink;
-        // 页面自己会画审批卡/结果: 进前台撤掉后台留下的系统通知; 页内横幅由
-        // replayApprovals 重画 (页面已有审批卡的不叠)
+        // 页面自己会画审批卡/结果: 进前台撤掉后台留下的系统通知
         ServerService.onAppForeground();
-        ServerService.replayApprovals();
         embedded.noteClientActivity();
         // 从"所有文件访问"设置页返回: 授权后重启服务以生效公开项目目录
         boolean granted = Environment.isExternalStorageManager();

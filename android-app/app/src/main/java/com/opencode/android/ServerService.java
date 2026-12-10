@@ -75,9 +75,6 @@ public class ServerService extends Service {
     private ServerManager server;
     private DeviceBridge deviceBridge;
     private final Handler main = new Handler(Looper.getMainLooper());
-    /** 还没处理完的审批。系统在本应用前台时不弹顶部横幅，页面用这份列表自己画。 */
-    private static final java.util.LinkedHashMap<String, String[]> openApprovals =
-            new java.util.LinkedHashMap<>();
 
     private Thread watchdog;
     private volatile boolean watchdogRunning;
@@ -174,15 +171,12 @@ public class ServerService extends Service {
     /** 页面和服务的进程内直连通道: 前后台切换时补发/撤回审批提醒, 不走 Intent */
     private static volatile ServerService current;
 
-    /** 回到前台: 撤掉后台留下的系统通知和页内横幅, 页面自己会画审批卡和结果。
-     *  openApprovals 保留: 页面若停在别的会话, replayApprovals 仍会用横幅兜底。 */
+    /** 回到前台: 撤掉后台留下的系统通知, 页面自己会画审批卡和结果 */
     static void onAppForeground() {
         ServerService s = current;
         if (s == null) return;
         s.clearPermissionNotifications();
         s.clearQuestionReminder();
-        MainActivity.ApprovalBanner banner = MainActivity.approvalBanner;
-        if (banner != null) banner.dismissAll();
         s.notifDebug("app foreground");
     }
 
@@ -1020,17 +1014,13 @@ public class ServerService extends Service {
                     dismiss = false;
                     break;
             }
-            // 成功/失效立即撤掉本条横幅 (不等 10s 轮询的 clear, 否则"已处理还挂着");
-            // 未知失败保留横幅 (key 未动, 下轮不会重弹打扰, 用户仍可重试)
+            // 成功/失效立即撤掉本条通知 (不等 10s 轮询的 clear, 否则"已处理还挂着")
             if (dismiss) {
                 try {
                     NotificationManager nm2 =
                             (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
                     nm2.cancel(permissionNotifId(id));
                 } catch (Exception ignored) {}
-                retractApproval(id);
-            } else {
-                replayOne(id);
             }
             // Toast 必须在主线程 (后台线程调用在部分 ROM 会抛异常)
             main.post(() -> android.widget.Toast.makeText(this, toast,
@@ -1144,11 +1134,8 @@ public class ServerService extends Service {
             String sess = req.optString("sessionID", "");
             if (sess.isEmpty()) sess = req.optString("sessionId", "");
             if (sess.isEmpty()) sess = req.optString("session_id", "");
-            // 页内横幅先记上: 页面(可能停在别的会话/别的页面)没画审批卡时靠它兜底,
-            // 页面自己画了卡则由 MainActivity 的延迟检查跳过, 不叠两套
-            publishApproval(n.id, n.title, n.text, dir, sess);
             if (MainActivity.foreground) {
-                // 前台不发系统通知: 页面里能看到; 也不写 permissionNotifiedKey,
+                // 前台不发系统通知: 页面里看到审批卡; 也不写 permissionNotifiedKey,
                 // 切后台时 onAppBackground 会补发
                 notifDebug("perm fg-skip req=" + n.id);
                 return;
@@ -1168,71 +1155,7 @@ public class ServerService extends Service {
         }
     }
 
-    /** 该审批是否仍待处理 (页内横幅延迟显示前复查, 避免已答完的卡又冒出来) */
-    static boolean isApprovalOpen(String id) {
-        if (id == null) return false;
-        synchronized (openApprovals) {
-            return openApprovals.containsKey(id);
-        }
-    }
-
-    /** 页面在前台时系统不弹顶部横幅，把同一条审批画在页面顶部。 */
-    private static void publishApproval(String id, String title, String text, String dir, String session) {
-        if (id == null || id.isEmpty()) return;
-        String t = title == null ? "" : title;
-        String body = text == null ? "" : text;
-        String d = dir == null ? "" : dir;
-        String s = session == null ? "" : session;
-        synchronized (openApprovals) {
-            openApprovals.put(id, new String[]{t, body, d, s});
-        }
-        MainActivity.ApprovalBanner banner = MainActivity.approvalBanner;
-        if (banner != null) banner.show(id, t, body, d, s);
-    }
-
-    static void retractApproval(String id) {
-        if (id == null) return;
-        synchronized (openApprovals) { openApprovals.remove(id); }
-        MainActivity.ApprovalBanner banner = MainActivity.approvalBanner;
-        if (banner != null) banner.dismiss(id);
-    }
-
-    /** 未处理审批的快照 {id, 标题, 正文, 目录, 会话}，供页面切到对应会话后撤横幅 */
-    static String[][] openApprovalRows() {
-        synchronized (openApprovals) {
-            String[][] rows = new String[openApprovals.size()][];
-            int i = 0;
-            for (java.util.Map.Entry<String, String[]> e : openApprovals.entrySet()) {
-                String[] v = e.getValue();
-                rows[i++] = new String[]{e.getKey(), v[0], v[1], v[2], v[3]};
-            }
-            return rows;
-        }
-    }
-
-    private static void retractAllApprovals() {
-        synchronized (openApprovals) { openApprovals.clear(); }
-        MainActivity.ApprovalBanner banner = MainActivity.approvalBanner;
-        if (banner != null) banner.dismissAll();
-    }
-
-    /** 回到页面时把还没处理的审批再画出来。调用方在主线程。 */
-    public static void replayApprovals() {
-        MainActivity.ApprovalBanner banner = MainActivity.approvalBanner;
-        if (banner == null) return;
-        for (String[] r : openApprovalRows()) banner.show(r[0], r[1], r[2], r[3], r[4]);
-    }
-
-    private static void replayOne(String id) {
-        MainActivity.ApprovalBanner banner = MainActivity.approvalBanner;
-        if (banner == null || id == null) return;
-        String[] v;
-        synchronized (openApprovals) { v = openApprovals.get(id); }
-        if (v != null) banner.show(id, v[0], v[1], v[2], v[3]);
-    }
-
-    /** 回到前台: 撤掉系统通知, 但保留 openApprovals — 页面若停在别的会话,
-     *  由 replayApprovals 继续用页内横幅兜底 */
+    /** 回到前台: 撤掉系统通知 (页面自己会画审批卡) */
     private void clearPermissionNotifications() {
         if (permissionNotifiedKey.isEmpty()) return;
         permissionNotifiedKey = "";
@@ -1245,7 +1168,6 @@ public class ServerService extends Service {
 
     /** 待批准请求已处理/用户回到 App: 撤掉提醒 (未点开过的还会留在通知栏, 正好当常驻提示) */
     private void clearPermissionReminder() {
-        retractAllApprovals();
         clearPermissionNotifications();
     }
 
@@ -1270,26 +1192,18 @@ public class ServerService extends Service {
         return keep.toString();
     }
 
-    /** 已答复的请求即使还有别的新请求在排队, 也要撤掉自己的横幅和通知。
+    /** 已答复的请求即使还有别的新请求在排队, 也要撤掉自己的通知。
      *  旧逻辑只在列表全空时整体清: "批完 A 页面马上弹 B" 会让 A 的通知一直挂着,
      *  文案还是 A 的命令, 看着像多冒出一个审批。 */
     private void prunePermissionReminders(java.util.Set<String> alive) {
-        // 前台不发系统通知, permissionNotifiedKey 为空; 但页内横幅的 openApprovals 仍要按
-        // 待批列表对账, 否则回到前台 replayApprovals 会把已答完的卡又画出来
-        java.util.List<String> known = new java.util.ArrayList<>();
-        if (!permissionNotifiedKey.isEmpty()) {
-            for (String id : permissionNotifiedKey.split(",")) {
-                if (!id.isEmpty()) known.add(id);
-            }
-        }
-        synchronized (openApprovals) { known.addAll(openApprovals.keySet()); }
+        if (permissionNotifiedKey.isEmpty()) return;
+        String keep = pruneNotified(permissionNotifiedKey, alive);
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        for (String id : known) {
-            if (alive.contains(id)) continue;
+        for (String id : permissionNotifiedKey.split(",")) {
+            if (id.isEmpty() || keep.contains(id + ",")) continue;
             nm.cancel(permissionNotifId(id));
-            retractApproval(id);
         }
-        permissionNotifiedKey = pruneNotified(permissionNotifiedKey, alive);
+        permissionNotifiedKey = keep;
     }
 
     /** 提问同上: 答完一个还有下一个时, 旧的提问通知不能留 */
